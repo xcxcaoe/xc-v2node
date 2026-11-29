@@ -107,7 +107,7 @@ before_show_menu() {
 }
 
 install() {
-    bash <(curl -Ls https://qsn.qnno.de/downloads/v2node/install.sh)
+    bash <(curl -Ls https://raw.githubusercontent.com/xcxcaoe/xc-v2node/gvboard/script/install.sh)
     if [[ $? == 0 ]]; then
         if [[ $# == 0 ]]; then
             start
@@ -123,7 +123,7 @@ update() {
     else
         version=$2
     fi
-    bash <(curl -Ls https://qsn.qnno.de/downloads/v2node/install.sh) $version
+    bash <(curl -Ls https://raw.githubusercontent.com/xcxcaoe/xc-v2node/gvboard/script/install.sh) $version
     if [[ $? == 0 ]]; then
         echo -e "${green}鏇存柊瀹屾垚锛屽凡鑷姩閲嶅惎 v2node锛岃浣跨敤 v2node log 鏌ョ湅杩愯鏃ュ織${plain}"
         exit
@@ -307,7 +307,7 @@ show_log() {
 }
 
 update_shell() {
-    wget -O /usr/bin/v2node -N --no-check-certificate https://qsn.qnno.de/downloads/v2node/v2node.sh
+    wget -O /usr/bin/v2node -N --no-check-certificate https://raw.githubusercontent.com/xcxcaoe/xc-v2node/gvboard/script/v2node.sh
     if [[ $? != 0 ]]; then
         echo ""
         echo -e "${red}涓嬭浇鑴氭湰澶辫触锛岃妫€鏌ユ湰鏈鸿兘鍚﹁繛鎺?Github${plain}"

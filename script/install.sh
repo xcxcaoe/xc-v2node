@@ -277,20 +277,20 @@ install_v2node() {
     cd /usr/local/v2node/
 
     if  [[ -z "$version_param" ]] ; then
-        last_version=$(curl -Ls "https://qsn.qnno.de/downloads/v2node/latest.json" | grep -o '"version": *"[^"]*"' | head -n 1 | cut -d'"' -f4)
+        last_version=$(curl -Ls "https://api.github.com/repos/xcxcaoe/xc-v2node/releases" | grep '"tag_name":' | grep '\-gvboard' | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/')
         if [[ ! -n "$last_version" ]]; then
-            last_version="v0.4.9-gvboard.5-xc1"
+            last_version="v0.4.9-gvboard.5-xc2"
         fi
         echo -e "${green}检测到最新 xc-v2node 版本：${last_version}，开始安装...${plain}"
-        url="https://qsn.qnno.de/downloads/v2node/releases/${last_version}/v2node-linux-${arch}.zip"
+        url="https://github.com/xcxcaoe/xc-v2node/releases/download/${last_version}/v2node-linux-${arch}.zip"
         curl -sL "$url" | pv -s 30M -W -N "下载进度" > /usr/local/v2node/v2node-linux.zip
         if [[ $? -ne 0 ]]; then
-            echo -e "${red}下载 v2node 失败，请确保你的服务器能够访问面板下载地址${plain}"
+            echo -e "${red}下载 v2node 失败，请确保你的服务器能够访问 GitHub${plain}"
             exit 1
         fi
     else
         last_version="v${version_param#v}"
-        url="https://qsn.qnno.de/downloads/v2node/releases/${last_version}/v2node-linux-${arch}.zip"
+        url="https://github.com/xcxcaoe/xc-v2node/releases/download/${last_version}/v2node-linux-${arch}.zip"
         curl -sL "$url" | pv -s 30M -W -N "下载进度" > /usr/local/v2node/v2node-linux.zip
         if [[ $? -ne 0 ]]; then
             echo -e "${red}下载 v2node $1 失败，请确保此版本存在${plain}"
@@ -404,7 +404,7 @@ EOF
     fi
 
 
-    curl -o /usr/bin/v2node -Ls https://qsn.qnno.de/downloads/v2node/v2node.sh
+    curl -o /usr/bin/v2node -Ls https://raw.githubusercontent.com/xcxcaoe/xc-v2node/gvboard/script/v2node.sh
     chmod +x /usr/bin/v2node
 
     cd $cur_dir
@@ -427,7 +427,6 @@ EOF
     echo "v2node uninstall    - 卸载 v2node"
     echo "v2node version      - 查看 v2node 版本"
     echo "------------------------------------------"
-    curl -fsS --max-time 10 "https://api.v-50.me/counter" || true
 
     if [[ $first_install == true ]]; then
         read -rp "检测到你为第一次安装 v2node，是否自动生成 /etc/v2node/config.json？(y/n): " if_generate

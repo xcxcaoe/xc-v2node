@@ -22,7 +22,7 @@ import (
 
 // 远程更新：面板只下发版本号，下载地址固定为本仓库的 Release，下载后按同一 Release 中的 .dgst 校验 sha256。
 
-const releaseBase = "https://qsn.qnno.de/downloads/v2node/releases/"
+const releaseBase = "https://github.com/xcxcaoe/xc-v2node/releases/download/"
 
 const (
 	maxArchive = 256 << 20

@@ -277,22 +277,20 @@ install_v2node() {
     cd /usr/local/v2node/
 
     if  [[ -z "$version_param" ]] ; then
-        last_version=$(curl -Ls "https://api.github.com/repos/xcxcaoe/xc-v2node/releases" | grep '"tag_name":' | grep '\-gvboard' | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/')
+        last_version=$(curl -Ls "https://api.github.com/repos/xcxcaoe/xc-v2node/releases" | grep '"tag_name":' | grep '\-gvboard' | sed -E 's/.*"([^"]+)".*/\1/' | sort -V | tail -n 1)
         if [[ ! -n "$last_version" ]]; then
             last_version="v0.4.9-gvboard.5-xc2"
         fi
         echo -e "${green}检测到最新 xc-v2node 版本：${last_version}，开始安装...${plain}"
         url="https://github.com/xcxcaoe/xc-v2node/releases/download/${last_version}/v2node-linux-${arch}.zip"
-        curl -sL "$url" | pv -s 30M -W -N "下载进度" > /usr/local/v2node/v2node-linux.zip
-        if [[ $? -ne 0 ]]; then
+        if ! curl -fSL "$url" -o /usr/local/v2node/v2node-linux.zip; then
             echo -e "${red}下载 v2node 失败，请确保你的服务器能够访问 GitHub${plain}"
             exit 1
         fi
     else
         last_version="v${version_param#v}"
         url="https://github.com/xcxcaoe/xc-v2node/releases/download/${last_version}/v2node-linux-${arch}.zip"
-        curl -sL "$url" | pv -s 30M -W -N "下载进度" > /usr/local/v2node/v2node-linux.zip
-        if [[ $? -ne 0 ]]; then
+        if ! curl -fSL "$url" -o /usr/local/v2node/v2node-linux.zip; then
             echo -e "${red}下载 v2node $1 失败，请确保此版本存在${plain}"
             exit 1
         fi

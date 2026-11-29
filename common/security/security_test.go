@@ -47,3 +47,16 @@ func TestHoneypotDedupAndExclude(t *testing.T) {
 		t.Fatalf("expected 1 deduped event for 9.9.9.9, got %+v", ev)
 	}
 }
+
+func TestSSHFailRegexParsing(t *testing.T) {
+	m := NewHoneypotManager()
+	defer m.Close()
+	m.Apply(&machine.HoneypotConfig{Enabled: true})
+	m.parseSSHLine("Failed password for invalid user testuser from 167.148.6.89 port 51234 ssh2")
+	m.parseSSHLine("Connection closed by authenticating user root 203.0.113.5 port 44444 [preauth]")
+	m.parseSSHLine("Accepted publickey for root from 8.8.8.8 port 22 ssh2")
+	ev := m.DrainHoneypotEvents()
+	if len(ev) != 1 || ev[0].IP != "167.148.6.89" || ev[0].Kind != "ssh" || ev[0].PathOrPort != "22" {
+		t.Fatalf("unexpected ssh events: %+v", ev)
+	}
+}

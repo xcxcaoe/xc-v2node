@@ -2,10 +2,12 @@ package security
 
 import (
 	"bufio"
+	"context"
 	"fmt"
 	"io"
 	"net"
 	"os"
+	"os/exec"
 	"regexp"
 	"slices"
 	"strconv"
@@ -192,7 +194,12 @@ func (m *HoneypotManager) watchSSHLogs(stopCh <-chan struct{}) {
 	}
 
 	activePath = findFile()
-	if activePath != "" {
+	if activePath == "" {
+		if jctl, err := exec.LookPath("journalctl"); err == nil && jctl != "" {
+			m.watchSSHJournal(jctl, stopCh)
+			return
+		}
+	} else {
 		if st, err := os.Stat(activePath); err == nil {
 			offset = st.Size()
 		}
@@ -237,13 +244,7 @@ func (m *HoneypotManager) watchSSHLogs(stopCh <-chan struct{}) {
 			for {
 				line, err := reader.ReadString('\n')
 				if len(line) > 0 {
-					if matches := sshFailRegex.FindStringSubmatch(line); len(matches) >= 2 {
-						trimmed := strings.TrimSpace(line)
-						if len(trimmed) > 200 {
-							trimmed = trimmed[:200]
-						}
-						m.record(matches[1], "ssh", "22", trimmed)
-					}
+					m.parseSSHLine(line)
 				}
 				if err != nil {
 					break
@@ -253,6 +254,51 @@ func (m *HoneypotManager) watchSSHLogs(stopCh <-chan struct{}) {
 				offset = cur
 			}
 			_ = f.Close()
+		}
+	}
+}
+
+func (m *HoneypotManager) parseSSHLine(line string) {
+	if matches := sshFailRegex.FindStringSubmatch(line); len(matches) >= 2 {
+		trimmed := strings.TrimSpace(line)
+		if len(trimmed) > 200 {
+			trimmed = trimmed[:200]
+		}
+		m.record(matches[1], "ssh", "22", trimmed)
+	}
+}
+
+func (m *HoneypotManager) watchSSHJournal(jctl string, stopCh <-chan struct{}) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		<-stopCh
+		cancel()
+	}()
+
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		cmd := exec.CommandContext(ctx, jctl, "-u", "ssh", "-u", "sshd", "-n", "0", "-f", "--no-pager", "-o", "cat")
+		stdout, err := cmd.StdoutPipe()
+		if err != nil || cmd.Start() != nil {
+			select {
+			case <-stopCh:
+				return
+			case <-time.After(5 * time.Second):
+				continue
+			}
+		}
+		scanner := bufio.NewScanner(stdout)
+		for scanner.Scan() {
+			m.parseSSHLine(scanner.Text())
+		}
+		_ = cmd.Wait()
+		select {
+		case <-stopCh:
+			return
+		case <-time.After(5 * time.Second):
 		}
 	}
 }

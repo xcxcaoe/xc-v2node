@@ -8,7 +8,7 @@ plain='\033[0m'
 cur_dir=$(pwd)
 
 # check root
-[[ $EUID -ne 0 ]] && echo -e "${red}閿欒锛?{plain} 蹇呴』浣跨敤root鐢ㄦ埛杩愯姝よ剼鏈紒\n" && exit 1
+[[ $EUID -ne 0 ]] && echo -e "${red}错误：${plain} 必须使用root用户运行此脚本！\n" && exit 1
 
 # check os
 if [[ -f /etc/redhat-release ]]; then
@@ -30,7 +30,7 @@ elif cat /proc/version | grep -Eqi "centos|red hat|redhat|rocky|alma|oracle linu
 elif cat /proc/version | grep -Eqi "arch"; then
     release="arch"
 else
-    echo -e "${red}鏈娴嬪埌绯荤粺鐗堟湰锛岃鑱旂郴鑴氭湰浣滆€咃紒${plain}\n" && exit 1
+    echo -e "${red}未检测到系统版本，请联系脚本作者！${plain}\n" && exit 1
 fi
 
 arch=$(uname -m)
@@ -43,11 +43,11 @@ elif [[ $arch == "s390x" ]]; then
     arch="s390x"
 else
     arch="64"
-    echo -e "${red}妫€娴嬫灦鏋勫け璐ワ紝浣跨敤榛樿鏋舵瀯: ${arch}${plain}"
+    echo -e "${red}检测架构失败，使用默认架构: ${arch}${plain}"
 fi
 
 if [ "$(getconf WORD_BIT)" != '32' ] && [ "$(getconf LONG_BIT)" != '64' ] ; then
-    echo "鏈蒋浠朵笉鏀寔 32 浣嶇郴缁?x86)锛岃浣跨敤 64 浣嶇郴缁?x86_64)锛屽鏋滄娴嬫湁璇紝璇疯仈绯讳綔鑰?
+    echo "本软件不支持 32 位系统(x86)，请使用 64 位系统(x86_64)，如果检测有误，请联系作者"
     exit 2
 fi
 
@@ -61,24 +61,24 @@ fi
 
 if [[ x"${release}" == x"centos" ]]; then
     if [[ ${os_version} -le 6 ]]; then
-        echo -e "${red}璇蜂娇鐢?CentOS 7 鎴栨洿楂樼増鏈殑绯荤粺锛?{plain}\n" && exit 1
+        echo -e "${red}请使用 CentOS 7 或更高版本的系统！${plain}\n" && exit 1
     fi
     if [[ ${os_version} -eq 7 ]]; then
-        echo -e "${red}娉ㄦ剰锛?CentOS 7 鏃犳硶浣跨敤hysteria1/2鍗忚锛?{plain}\n"
+        echo -e "${red}注意： CentOS 7 无法使用hysteria1/2协议！${plain}\n"
     fi
 elif [[ x"${release}" == x"ubuntu" ]]; then
     if [[ ${os_version} -lt 16 ]]; then
-        echo -e "${red}璇蜂娇鐢?Ubuntu 16 鎴栨洿楂樼増鏈殑绯荤粺锛?{plain}\n" && exit 1
+        echo -e "${red}请使用 Ubuntu 16 或更高版本的系统！${plain}\n" && exit 1
     fi
 elif [[ x"${release}" == x"debian" ]]; then
     if [[ ${os_version} -lt 8 ]]; then
-        echo -e "${red}璇蜂娇鐢?Debian 8 鎴栨洿楂樼増鏈殑绯荤粺锛?{plain}\n" && exit 1
+        echo -e "${red}请使用 Debian 8 或更高版本的系统！${plain}\n" && exit 1
     fi
 fi
 
 confirm() {
     if [[ $# > 1 ]]; then
-        echo && read -rp "$1 [榛樿$2]: " temp
+        echo && read -rp "$1 [默认$2]: " temp
         if [[ x"${temp}" == x"" ]]; then
             temp=$2
         fi
@@ -93,7 +93,7 @@ confirm() {
 }
 
 confirm_restart() {
-    confirm "鏄惁閲嶅惎v2node" "y"
+    confirm "是否重启v2node" "y"
     if [[ $? == 0 ]]; then
         restart
     else
@@ -102,7 +102,7 @@ confirm_restart() {
 }
 
 before_show_menu() {
-    echo && echo -n -e "${yellow}鎸夊洖杞﹁繑鍥炰富鑿滃崟: ${plain}" && read temp
+    echo && echo -n -e "${yellow}按回车返回主菜单: ${plain}" && read temp
     show_menu
 }
 
@@ -119,13 +119,13 @@ install() {
 
 update() {
     if [[ $# == 0 ]]; then
-        echo && echo -n -e "杈撳叆鎸囧畾鐗堟湰(榛樿鏈€鏂扮増): " && read version
+        echo && echo -n -e "输入指定版本(默认最新版): " && read version
     else
         version=$2
     fi
     bash <(curl -Ls https://raw.githubusercontent.com/xcxcaoe/xc-v2node/gvboard/script/install.sh) $version
     if [[ $? == 0 ]]; then
-        echo -e "${green}鏇存柊瀹屾垚锛屽凡鑷姩閲嶅惎 v2node锛岃浣跨敤 v2node log 鏌ョ湅杩愯鏃ュ織${plain}"
+        echo -e "${green}更新完成，已自动重启 v2node，请使用 v2node log 查看运行日志${plain}"
         exit
     fi
 
@@ -135,30 +135,30 @@ update() {
 }
 
 config() {
-    echo "v2node鍦ㄤ慨鏀归厤缃悗浼氳嚜鍔ㄥ皾璇曢噸鍚?
+    echo "v2node在修改配置后会自动尝试重启"
     vi /etc/v2node/config.json
     sleep 2
     restart
     check_status
     case $? in
         0)
-            echo -e "v2node鐘舵€? ${green}宸茶繍琛?{plain}"
+            echo -e "v2node状态: ${green}已运行${plain}"
             ;;
         1)
-            echo -e "妫€娴嬪埌鎮ㄦ湭鍚姩v2node鎴杤2node鑷姩閲嶅惎澶辫触锛屾槸鍚︽煡鐪嬫棩蹇楋紵[Y/n]" && echo
-            read -e -rp "(榛樿: y):" yn
+            echo -e "检测到您未启动v2node或v2node自动重启失败，是否查看日志？[Y/n]" && echo
+            read -e -rp "(默认: y):" yn
             [[ -z ${yn} ]] && yn="y"
             if [[ ${yn} == [Yy] ]]; then
                show_log
             fi
             ;;
         2)
-            echo -e "v2node鐘舵€? ${red}鏈畨瑁?{plain}"
+            echo -e "v2node状态: ${red}未安装${plain}"
     esac
 }
 
 uninstall() {
-    confirm "纭畾瑕佸嵏杞?v2node 鍚?" "n"
+    confirm "确定要卸载 v2node 吗?" "n"
     if [[ $? != 0 ]]; then
         if [[ $# == 0 ]]; then
             show_menu
@@ -180,7 +180,7 @@ uninstall() {
     rm /usr/local/v2node/ -rf
 
     echo ""
-    echo -e "鍗歌浇鎴愬姛锛屽鏋滀綘鎯冲垹闄ゆ鑴氭湰锛屽垯閫€鍑鸿剼鏈悗杩愯 ${green}rm /usr/bin/v2node -f${plain} 杩涜鍒犻櫎"
+    echo -e "卸载成功，如果你想删除此脚本，则退出脚本后运行 ${green}rm /usr/bin/v2node -f${plain} 进行删除"
     echo ""
 
     if [[ $# == 0 ]]; then
@@ -192,7 +192,7 @@ start() {
     check_status
     if [[ $? == 0 ]]; then
         echo ""
-        echo -e "${green}v2node宸茶繍琛岋紝鏃犻渶鍐嶆鍚姩锛屽闇€閲嶅惎璇烽€夋嫨閲嶅惎${plain}"
+        echo -e "${green}v2node已运行，无需再次启动，如需重启请选择重启${plain}"
     else
         if [[ x"${release}" == x"alpine" ]]; then
             service v2node start
@@ -202,9 +202,9 @@ start() {
         sleep 2
         check_status
         if [[ $? == 0 ]]; then
-            echo -e "${green}v2node 鍚姩鎴愬姛锛岃浣跨敤 v2node log 鏌ョ湅杩愯鏃ュ織${plain}"
+            echo -e "${green}v2node 启动成功，请使用 v2node log 查看运行日志${plain}"
         else
-            echo -e "${red}v2node鍙兘鍚姩澶辫触锛岃绋嶅悗浣跨敤 v2node log 鏌ョ湅鏃ュ織淇℃伅${plain}"
+            echo -e "${red}v2node可能启动失败，请稍后使用 v2node log 查看日志信息${plain}"
         fi
     fi
 
@@ -222,9 +222,9 @@ stop() {
     sleep 2
     check_status
     if [[ $? == 1 ]]; then
-        echo -e "${green}v2node 鍋滄鎴愬姛${plain}"
+        echo -e "${green}v2node 停止成功${plain}"
     else
-        echo -e "${red}v2node鍋滄澶辫触锛屽彲鑳芥槸鍥犱负鍋滄鏃堕棿瓒呰繃浜嗕袱绉掞紝璇风◢鍚庢煡鐪嬫棩蹇椾俊鎭?{plain}"
+        echo -e "${red}v2node停止失败，可能是因为停止时间超过了两秒，请稍后查看日志信息${plain}"
     fi
 
     if [[ $# == 0 ]]; then
@@ -241,9 +241,9 @@ restart() {
     sleep 2
     check_status
     if [[ $? == 0 ]]; then
-        echo -e "${green}v2node 閲嶅惎鎴愬姛锛岃浣跨敤 v2node log 鏌ョ湅杩愯鏃ュ織${plain}"
+        echo -e "${green}v2node 重启成功，请使用 v2node log 查看运行日志${plain}"
     else
-        echo -e "${red}v2node鍙兘鍚姩澶辫触锛岃绋嶅悗浣跨敤 v2node log 鏌ョ湅鏃ュ織淇℃伅${plain}"
+        echo -e "${red}v2node可能启动失败，请稍后使用 v2node log 查看日志信息${plain}"
     fi
     if [[ $# == 0 ]]; then
         before_show_menu
@@ -268,9 +268,9 @@ enable() {
         systemctl enable v2node
     fi
     if [[ $? == 0 ]]; then
-        echo -e "${green}v2node 璁剧疆寮€鏈鸿嚜鍚垚鍔?{plain}"
+        echo -e "${green}v2node 设置开机自启成功${plain}"
     else
-        echo -e "${red}v2node 璁剧疆寮€鏈鸿嚜鍚け璐?{plain}"
+        echo -e "${red}v2node 设置开机自启失败${plain}"
     fi
 
     if [[ $# == 0 ]]; then
@@ -285,9 +285,9 @@ disable() {
         systemctl disable v2node
     fi
     if [[ $? == 0 ]]; then
-        echo -e "${green}v2node 鍙栨秷寮€鏈鸿嚜鍚垚鍔?{plain}"
+        echo -e "${green}v2node 取消开机自启成功${plain}"
     else
-        echo -e "${red}v2node 鍙栨秷寮€鏈鸿嚜鍚け璐?{plain}"
+        echo -e "${red}v2node 取消开机自启失败${plain}"
     fi
 
     if [[ $# == 0 ]]; then
@@ -297,7 +297,7 @@ disable() {
 
 show_log() {
     if [[ x"${release}" == x"alpine" ]]; then
-        echo -e "${red}alpine绯荤粺鏆備笉鏀寔鏃ュ織鏌ョ湅${plain}\n" && exit 1
+        echo -e "${red}alpine系统暂不支持日志查看${plain}\n" && exit 1
     else
         journalctl -u v2node.service -e --no-pager -f
     fi
@@ -310,11 +310,11 @@ update_shell() {
     wget -O /usr/bin/v2node -N --no-check-certificate https://raw.githubusercontent.com/xcxcaoe/xc-v2node/gvboard/script/v2node.sh
     if [[ $? != 0 ]]; then
         echo ""
-        echo -e "${red}涓嬭浇鑴氭湰澶辫触锛岃妫€鏌ユ湰鏈鸿兘鍚﹁繛鎺?Github${plain}"
+        echo -e "${red}下载脚本失败，请检查本机能否连接 Github${plain}"
         before_show_menu
     else
         chmod +x /usr/bin/v2node
-        echo -e "${green}鍗囩骇鑴氭湰鎴愬姛锛岃閲嶆柊杩愯鑴氭湰${plain}" && exit 0
+        echo -e "${green}升级脚本成功，请重新运行脚本${plain}" && exit 0
     fi
 }
 
@@ -362,7 +362,7 @@ check_uninstall() {
     check_status
     if [[ $? != 2 ]]; then
         echo ""
-        echo -e "${red}v2node宸插畨瑁咃紝璇蜂笉瑕侀噸澶嶅畨瑁?{plain}"
+        echo -e "${red}v2node已安装，请不要重复安装${plain}"
         if [[ $# == 0 ]]; then
             before_show_menu
         fi
@@ -376,7 +376,7 @@ check_install() {
     check_status
     if [[ $? == 2 ]]; then
         echo ""
-        echo -e "${red}璇峰厛瀹夎v2node${plain}"
+        echo -e "${red}请先安装v2node${plain}"
         if [[ $# == 0 ]]; then
             before_show_menu
         fi
@@ -390,29 +390,29 @@ show_status() {
     check_status
     case $? in
         0)
-            echo -e "v2node鐘舵€? ${green}宸茶繍琛?{plain}"
+            echo -e "v2node状态: ${green}已运行${plain}"
             show_enable_status
             ;;
         1)
-            echo -e "v2node鐘舵€? ${yellow}鏈繍琛?{plain}"
+            echo -e "v2node状态: ${yellow}未运行${plain}"
             show_enable_status
             ;;
         2)
-            echo -e "v2node鐘舵€? ${red}鏈畨瑁?{plain}"
+            echo -e "v2node状态: ${red}未安装${plain}"
     esac
 }
 
 show_enable_status() {
     check_enabled
     if [[ $? == 0 ]]; then
-        echo -e "鏄惁寮€鏈鸿嚜鍚? ${green}鏄?{plain}"
+        echo -e "是否开机自启: ${green}是${plain}"
     else
-        echo -e "鏄惁寮€鏈鸿嚜鍚? ${red}鍚?{plain}"
+        echo -e "是否开机自启: ${red}否${plain}"
     fi
 }
 
 show_v2node_version() {
-    echo -n "v2node 鐗堟湰锛?
+    echo -n "v2node 版本："
     /usr/local/v2node/v2node version
     echo ""
     if [[ $# == 0 ]]; then
@@ -443,7 +443,7 @@ generate_v2node_config() {
     ]
 }
 EOF
-        echo -e "${green}V2node 閰嶇疆鏂囦欢鐢熸垚瀹屾垚,姝ｅ湪閲嶆柊鍚姩鏈嶅姟${plain}"
+        echo -e "${green}V2node 配置文件生成完成,正在重新启动服务${plain}"
         if [[ x"${release}" == x"alpine" ]]; then
             service v2node restart
         else
@@ -453,26 +453,26 @@ EOF
         check_status
         echo -e ""
         if [[ $? == 0 ]]; then
-            echo -e "${green}v2node 閲嶅惎鎴愬姛${plain}"
+            echo -e "${green}v2node 重启成功${plain}"
         else
-            echo -e "${red}v2node 鍙兘鍚姩澶辫触锛岃浣跨敤 v2node log 鏌ョ湅鏃ュ織淇℃伅${plain}"
+            echo -e "${red}v2node 可能启动失败，请使用 v2node log 查看日志信息${plain}"
         fi
 }
 
 
 generate_config_file() {
-    # 浜や簰寮忔敹闆嗗弬鏁帮紝鎻愪緵绀轰緥榛樿鍊?
-    read -rp "闈㈡澘API鍦板潃[鏍煎紡: https://example.com/]: " api_host
+    # 交互式收集参数，提供示例默认值
+    read -rp "面板API地址[格式: https://example.com/]: " api_host
     api_host=${api_host:-https://example.com/}
-    read -rp "鑺傜偣ID: " node_id
+    read -rp "节点ID: " node_id
     node_id=${node_id:-1}
-    read -rp "鑺傜偣閫氳瀵嗛挜: " api_key
+    read -rp "节点通讯密钥: " api_key
 
-    # 鐢熸垚閰嶇疆鏂囦欢锛堣鐩栧彲鑳戒粠鍖呬腑澶嶅埗鐨勬ā鏉匡級
+    # 生成配置文件（覆盖可能从包中复制的模板）
     generate_v2node_config "$api_host" "$node_id" "$api_key"
 }
 
-# 鏀惧紑闃茬伀澧欑鍙?
+# 放开防火墙端口
 open_ports() {
     systemctl stop firewalld.service 2>/dev/null
     systemctl disable firewalld.service 2>/dev/null
@@ -486,58 +486,58 @@ open_ports() {
     iptables -F 2>/dev/null
     iptables -X 2>/dev/null
     netfilter-persistent save 2>/dev/null
-    echo -e "${green}鏀惧紑闃茬伀澧欑鍙ｆ垚鍔燂紒${plain}"
+    echo -e "${green}放开防火墙端口成功！${plain}"
 }
 
 show_usage() {
-    echo "v2node 绠＄悊鑴氭湰浣跨敤鏂规硶: "
+    echo "v2node 管理脚本使用方法: "
     echo "------------------------------------------"
-    echo "v2node              - 鏄剧ず绠＄悊鑿滃崟 (鍔熻兘鏇村)"
-    echo "v2node start        - 鍚姩 v2node"
-    echo "v2node stop         - 鍋滄 v2node"
-    echo "v2node restart      - 閲嶅惎 v2node"
-    echo "v2node status       - 鏌ョ湅 v2node 鐘舵€?
-    echo "v2node enable       - 璁剧疆 v2node 寮€鏈鸿嚜鍚?
-    echo "v2node disable      - 鍙栨秷 v2node 寮€鏈鸿嚜鍚?
-    echo "v2node log          - 鏌ョ湅 v2node 鏃ュ織"
-    echo "v2node x25519       - 鐢熸垚 x25519 瀵嗛挜"
-    echo "v2node generate     - 鐢熸垚 v2node 閰嶇疆鏂囦欢"
-    echo "v2node update       - 鏇存柊 v2node"
-    echo "v2node update x.x.x - 瀹夎 v2node 鎸囧畾鐗堟湰"
-    echo "v2node install      - 瀹夎 v2node"
-    echo "v2node uninstall    - 鍗歌浇 v2node"
-    echo "v2node version      - 鏌ョ湅 v2node 鐗堟湰"
+    echo "v2node              - 显示管理菜单 (功能更多)"
+    echo "v2node start        - 启动 v2node"
+    echo "v2node stop         - 停止 v2node"
+    echo "v2node restart      - 重启 v2node"
+    echo "v2node status       - 查看 v2node 状态"
+    echo "v2node enable       - 设置 v2node 开机自启"
+    echo "v2node disable      - 取消 v2node 开机自启"
+    echo "v2node log          - 查看 v2node 日志"
+    echo "v2node x25519       - 生成 x25519 密钥"
+    echo "v2node generate     - 生成 v2node 配置文件"
+    echo "v2node update       - 更新 v2node"
+    echo "v2node update x.x.x - 安装 v2node 指定版本"
+    echo "v2node install      - 安装 v2node"
+    echo "v2node uninstall    - 卸载 v2node"
+    echo "v2node version      - 查看 v2node 版本"
     echo "------------------------------------------"
 }
 
 show_menu() {
     echo -e "
-  ${green}v2node 鍚庣绠＄悊鑴氭湰锛?{plain}${red}涓嶉€傜敤浜巇ocker${plain}
---- https://github.com/xcxcadc/xc-v2node ---
-  ${green}0.${plain} 淇敼閰嶇疆
-鈥斺€斺€斺€斺€斺€斺€斺€斺€斺€斺€斺€斺€斺€斺€斺€?
-  ${green}1.${plain} 瀹夎 v2node
-  ${green}2.${plain} 鏇存柊 v2node
-  ${green}3.${plain} 鍗歌浇 v2node
-鈥斺€斺€斺€斺€斺€斺€斺€斺€斺€斺€斺€斺€斺€斺€斺€?
-  ${green}4.${plain} 鍚姩 v2node
-  ${green}5.${plain} 鍋滄 v2node
-  ${green}6.${plain} 閲嶅惎 v2node
-  ${green}7.${plain} 鏌ョ湅 v2node 鐘舵€?
-  ${green}8.${plain} 鏌ョ湅 v2node 鏃ュ織
-鈥斺€斺€斺€斺€斺€斺€斺€斺€斺€斺€斺€斺€斺€斺€斺€?
-  ${green}9.${plain} 璁剧疆 v2node 寮€鏈鸿嚜鍚?
-  ${green}10.${plain} 鍙栨秷 v2node 寮€鏈鸿嚜鍚?
-鈥斺€斺€斺€斺€斺€斺€斺€斺€斺€斺€斺€斺€斺€斺€斺€?
-  ${green}11.${plain} 鏌ョ湅 v2node 鐗堟湰
-  ${green}12.${plain} 鍗囩骇 v2node 缁存姢鑴氭湰
-  ${green}13.${plain} 鐢熸垚 v2node 閰嶇疆鏂囦欢
-  ${green}14.${plain} 鏀捐 VPS 鐨勬墍鏈夌綉缁滅鍙?
-  ${green}15.${plain} 閫€鍑鸿剼鏈?
+  ${green}v2node 后端管理脚本，${plain}${red}不适用于docker${plain}
+--- https://github.com/xcxcaoe/xc-v2node ---
+  ${green}0.${plain} 修改配置
+————————————————
+  ${green}1.${plain} 安装 v2node
+  ${green}2.${plain} 更新 v2node
+  ${green}3.${plain} 卸载 v2node
+————————————————
+  ${green}4.${plain} 启动 v2node
+  ${green}5.${plain} 停止 v2node
+  ${green}6.${plain} 重启 v2node
+  ${green}7.${plain} 查看 v2node 状态
+  ${green}8.${plain} 查看 v2node 日志
+————————————————
+  ${green}9.${plain} 设置 v2node 开机自启
+  ${green}10.${plain} 取消 v2node 开机自启
+————————————————
+  ${green}11.${plain} 查看 v2node 版本
+  ${green}12.${plain} 升级 v2node 维护脚本
+  ${green}13.${plain} 生成 v2node 配置文件
+  ${green}14.${plain} 放行 VPS 的所有网络端口
+  ${green}15.${plain} 退出脚本
  "
- #鍚庣画鏇存柊鍙姞鍏ヤ笂鏂瑰瓧绗︿覆涓?
+ #后续更新可加入上方字符串中
     show_status
-    echo && read -rp "璇疯緭鍏ラ€夋嫨 [0-15]: " num
+    echo && read -rp "请输入选择 [0-15]: " num
 
     case "${num}" in
         0) config ;;
@@ -556,7 +556,7 @@ show_menu() {
         13) generate_config_file ;;
         14) open_ports ;;
         15) exit ;;
-        *) echo -e "${red}璇疯緭鍏ユ纭殑鏁板瓧 [0-15]${plain}" ;;
+        *) echo -e "${red}请输入正确的数字 [0-15]${plain}" ;;
     esac
 }
 

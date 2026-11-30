@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	log "github.com/sirupsen/logrus"
 	panel "github.com/wyx2685/v2node/api/v2board"
@@ -25,6 +26,8 @@ type Controller struct {
 	info                    *panel.NodeInfo
 	nodeInfoMonitorPeriodic *task.Task
 	userReportPeriodic      *task.Task
+	auditReportPeriodic     *task.Task
+	auditPushInterval       time.Duration
 	renewCertPeriodic       *task.Task
 	auditor                 *audit.Auditor
 }

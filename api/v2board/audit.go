@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"time"
 
 	"encoding/json/v2"
 )
@@ -51,16 +52,30 @@ func (c *Client) GetAuditRules(ctx context.Context) (rules []AuditRule, changed 
 		return nil, false, fmt.Errorf("get audit rules: status %d", r.StatusCode())
 	}
 	var body struct {
-		Rules []AuditRule `json:"rules"`
+		Rules        []AuditRule `json:"rules"`
+		PushInterval int         `json:"push_interval"`
 	}
 	if err := json.Unmarshal(r.Body(), &body); err != nil {
 		return nil, false, fmt.Errorf("decode audit rules error: %w", err)
 	}
 	c.auditEtag = r.Header().Get("ETag")
+	if body.PushInterval >= 5 && body.PushInterval <= 300 {
+		c.auditPushInterval = body.PushInterval
+	} else if c.auditPushInterval == 0 {
+		c.auditPushInterval = 15
+	}
 	if body.Rules == nil {
 		body.Rules = []AuditRule{}
 	}
 	return body.Rules, true, nil
+}
+
+// AuditPushInterval 返回面板下发的审计独立上报间隔（默认 15s）。
+func (c *Client) AuditPushInterval() time.Duration {
+	if c.auditPushInterval >= 5 && c.auditPushInterval <= 300 {
+		return time.Duration(c.auditPushInterval) * time.Second
+	}
+	return 15 * time.Second
 }
 
 // ReportAudit 上报审计命中记录。

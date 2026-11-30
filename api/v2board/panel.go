@@ -20,10 +20,11 @@ type Client struct {
 	Token            string
 	NodeId           int
 	CertDir          string
-	nodeEtag         string
-	userEtag         string
-	auditEtag        string
-	responseBodyHash string
+	nodeEtag          string
+	userEtag          string
+	auditEtag         string
+	auditPushInterval int
+	responseBodyHash  string
 	UserList         *UserListBody
 	AliveMap         *AliveMap
 }

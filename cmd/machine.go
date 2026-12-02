@@ -373,10 +373,15 @@ func (r *machineRunner) checkUpdate() {
 		}
 		log.Infof("已更新到 %s，重启程序", u.Version)
 		r.stop()
+		if r.hp != nil {
+			r.hp.Close()
+		}
 		err = machine.Restart(exe)
 		log.WithField("err", err).Error("重启失败，新版本将在下次启动时生效")
 		p.client.Report(u.ID, err)
+		r.hp = security.NewHoneypotManager()
 		r.apply()
+		r.applyHoneypot()
 		return
 	}
 }
@@ -445,7 +450,7 @@ func (r *machineRunner) reportSecurity() {
 		if p.cfg == nil {
 			continue
 		}
-		if len(ngHits) > 0 && (p.cfg.Honeypot == nil || p.cfg.Honeypot.NodeGuardEnabled) {
+		if len(ngHits) > 0 && (p.cfg.Honeypot == nil || p.cfg.Honeypot.NodeGuardEnabled || p.cfg.Honeypot.Enabled) {
 			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 			if err := p.client.ReportNodeGuard(ctx, ngHits); err != nil {
 				log.WithField("err", err).Warnf("向面板 %s 上报 NodeGuard 探测失败", p.client.Cred.Panel)

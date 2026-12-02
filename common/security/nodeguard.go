@@ -49,11 +49,20 @@ func (t *NodeGuardTee) Handle(msg xlog.Message) {
 		reasonStr = fmt.Sprint(am.Reason)
 	}
 	uuid := uuidRegex.FindString(reasonStr)
+	RecordNodeGuardHit(ipStr, uuid, port)
+}
+
+// RecordNodeGuardHit 记录单条节点入口/诱饵端口被拒或金丝雀水印命中记录。
+func RecordNodeGuardHit(ipStr, uuidStr string, port int) {
+	ipStr = strings.TrimSpace(ipStr)
+	if !IsPublicIP(ipStr) {
+		return
+	}
 	ngMu.Lock()
 	if len(ngBuf) < maxNodeGuardBuf {
 		ngBuf = append(ngBuf, machine.NodeGuardHit{
 			IP:   ipStr,
-			UUID: strings.ToLower(uuid),
+			UUID: strings.ToLower(strings.TrimSpace(uuidStr)),
 			Port: port,
 			Ts:   time.Now().Unix(),
 		})

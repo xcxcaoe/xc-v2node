@@ -173,18 +173,7 @@ func (c *Client) GetNodeInfo(ctx context.Context) (node *NodeInfo, err error) {
 		return nil, fmt.Errorf("unsupport protocol: %s", cm.Protocol)
 	}
 	node.Tag = fmt.Sprintf("[%s]-%s:%d", c.APIHost, node.Type, node.Id)
-	cf := cm.TlsSettings.CertFile
-	kf := cm.TlsSettings.KeyFile
-	certDir := c.CertDir
-	if certDir == "" {
-		certDir = "/etc/v2node/"
-	}
-	if cf == "" {
-		cf = filepath.Join(certDir, cm.Protocol+strconv.Itoa(c.NodeId)+".cer")
-	}
-	if kf == "" {
-		kf = filepath.Join(certDir, cm.Protocol+strconv.Itoa(c.NodeId)+".key")
-	}
+	cf, kf := resolveCertPaths(c.CertDir, cm.Protocol, c.NodeId, cm.TlsSettings)
 	cm.CertInfo = &CertInfo{
 		CertMode:         cm.TlsSettings.CertMode,
 		CertFile:         cf,
@@ -257,4 +246,22 @@ func (t TlsSettings) PrimaryServerName() string {
 		return ""
 	}
 	return serverNames[0]
+}
+
+func resolveCertPaths(certDir, protocol string, nodeId int, tls TlsSettings) (string, string) {
+	if certDir == "" {
+		certDir = "/etc/v2node/"
+	}
+	var cf, kf string
+	if tls.CertMode == "file" {
+		cf = tls.CertFile
+		kf = tls.KeyFile
+	}
+	if cf == "" {
+		cf = filepath.Join(certDir, protocol+strconv.Itoa(nodeId)+".cer")
+	}
+	if kf == "" {
+		kf = filepath.Join(certDir, protocol+strconv.Itoa(nodeId)+".key")
+	}
+	return cf, kf
 }

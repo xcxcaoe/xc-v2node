@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"runtime"
@@ -433,8 +435,29 @@ func (r *machineRunner) applyHoneypot() {
 		}
 		merged.TCPPorts = append(merged.TCPPorts, h.TCPPorts...)
 		merged.ExcludeIPs = append(merged.ExcludeIPs, h.ExcludeIPs...)
+		merged.BlockIPs = append(merged.BlockIPs, h.BlockIPs...)
 	}
 	r.hp.Apply(merged)
+
+	// Sync NodeGuard cluster firewall blocklist (always protecting panel IPs & exclude_ips)
+	var blockIPs, protectedIPs []string
+	if merged != nil {
+		blockIPs = merged.BlockIPs
+		protectedIPs = append(protectedIPs, merged.ExcludeIPs...)
+	}
+	for _, p := range r.panels {
+		if p == nil || p.client == nil || p.client.Cred == nil {
+			continue
+		}
+		if u, err := url.Parse(p.client.Cred.Panel); err == nil && u.Hostname() != "" {
+			if ips, err := net.LookupIP(u.Hostname()); err == nil {
+				for _, ip := range ips {
+					protectedIPs = append(protectedIPs, ip.String())
+				}
+			}
+		}
+	}
+	security.ApplyBlocklist(blockIPs, protectedIPs)
 }
 
 func (r *machineRunner) reportSecurity() {
@@ -470,6 +493,7 @@ func (r *machineRunner) reportSecurity() {
 func machineHandle(creds []machine.Stored, confPath string, watchFile bool) {
 	r := &machineRunner{confPath: confPath, reloadCh: make(chan struct{}, 1), hp: security.NewHoneypotManager()}
 	defer r.hp.Close()
+	defer security.FlushBlocklist()
 	for _, s := range creds {
 		log.Infof("节点机模式：面板 %s，节点机 #%d", s.Cred.Panel, s.Cred.MachineID)
 		r.panels = append(r.panels, &panelState{client: &machine.Client{Cred: s.Cred, Version: version}})

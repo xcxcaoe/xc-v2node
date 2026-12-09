@@ -9,21 +9,26 @@ import (
 	"net/http"
 )
 
-// HoneypotConfig 面板下发的蜜罐与 NodeGuard 配置。
+// HoneypotConfig 面板下发的节点机蜜罐与 NodeGuard 配置。
 type HoneypotConfig struct {
 	Enabled          bool     `json:"enabled"`
 	NodeGuardEnabled bool     `json:"nodeguard_enabled"`
 	SSHWatch         bool     `json:"ssh_watch"`
 	TCPPorts         []int    `json:"tcp_ports"`
 	ExcludeIPs       []string `json:"exclude_ips"`
+	BlockIPs         []string `json:"block_ips,omitempty"`
 }
 
 // NodeGuardHit 节点入口被拒连接（无效 UUID 爆破探测）记录。
 type NodeGuardHit struct {
-	IP   string `json:"ip"`
-	UUID string `json:"uuid"`
-	Port int    `json:"port"`
-	Ts   int64  `json:"ts"`
+	IP       string `json:"ip"`
+	UUID     string `json:"uuid"`
+	Port     int    `json:"port"`
+	NodeID   int    `json:"node_id,omitempty"`
+	DstPort  int    `json:"dst_port,omitempty"`
+	Protocol string `json:"protocol,omitempty"`
+	Reason   string `json:"reason,omitempty"`
+	Ts       int64  `json:"ts"`
 }
 
 // HoneypotEvent 蜜罐探测事件（SSH 爆破 / 诱饵 TCP 端口扫描）。
@@ -47,21 +52,21 @@ func (c *Client) ReportNodeGuard(ctx context.Context, hits []NodeGuardHit) error
 	if err != nil {
 		return err
 	}
-	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+c.Cred.Token)
+	req.Header.Set("Content-Type", "application/json")
 	resp, err := httpClient.Do(req)
 	if err != nil {
 		return err
 	}
 	defer resp.Body.Close()
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 32<<10))
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 	if resp.StatusCode >= 400 {
 		return fmt.Errorf("nodeguard 上报返回 %d", resp.StatusCode)
 	}
 	return nil
 }
 
-// ReportHoneypot 上报 SSH 爆破与 TCP 诱饵端口扫描事件。
+// ReportHoneypot 上报蜜罐探测事件批次。
 func (c *Client) ReportHoneypot(ctx context.Context, events []HoneypotEvent) error {
 	if len(events) == 0 {
 		return nil
@@ -74,14 +79,14 @@ func (c *Client) ReportHoneypot(ctx context.Context, events []HoneypotEvent) err
 	if err != nil {
 		return err
 	}
-	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+c.Cred.Token)
+	req.Header.Set("Content-Type", "application/json")
 	resp, err := httpClient.Do(req)
 	if err != nil {
 		return err
 	}
 	defer resp.Body.Close()
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 32<<10))
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 	if resp.StatusCode >= 400 {
 		return fmt.Errorf("honeypot 上报返回 %d", resp.StatusCode)
 	}

@@ -152,7 +152,7 @@ func (m *HoneypotManager) acceptLoop(port int, ln net.Listener) {
 				n, _ := c.Read(buf)
 				uuidStr, metaUA := sniffDecoyPayload(buf[:n])
 				if uuidStr != "" {
-					RecordNodeGuardHit(remoteIP, uuidStr, dstPort)
+					RecordNodeGuardHitDetailed(remoteIP, uuidStr, dstPort, 0, "honeypot", "honeypot_probe")
 				}
 				m.recordWithKey(remoteIP, "tcp_scan", strconv.Itoa(dstPort), metaUA, uuidStr)
 			}(conn, ip, port)

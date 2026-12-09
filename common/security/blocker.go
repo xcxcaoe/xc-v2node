@@ -21,9 +21,15 @@ import (
 )
 
 const (
-	ipsetV4Name = "xc_ng_v4"
-	ipsetV6Name = "xc_ng_v6"
-	iptChain    = "XC_NODEGUARD"
+	ipsetV4Name   = "xc_ng_v4"
+	ipsetV6Name   = "xc_ng_v6"
+	iptChain      = "XC_NODEGUARD"
+	nftTableName  = "xc_nodeguard"
+	nftChainName  = "input"
+	nftSetV4IP    = "block_v4_ip"
+	nftSetV4Net   = "block_v4_net"
+	nftSetV6IP    = "block_v6_ip"
+	nftSetV6Net   = "block_v6_net"
 	maxBlockElems = 4096
 )
 
@@ -32,6 +38,7 @@ type blocklistState struct {
 	addrs        map[netip.Addr]struct{}
 	prefixes     []netip.Prefix
 	lastHash     string
+	fwBackend    string // "", "nft", "ipset"
 	fwConfigured bool
 	memDrops     atomic.Uint64
 }
@@ -225,7 +232,64 @@ func SanitizeBlocklist(rawEntries []string, protectedRaw []string) (addrs map[ne
 	return addrs, prefixes, v4Elems, v6Elems
 }
 
-// ApplyBlocklist 更新内存封禁表，并在 Linux 上原子同步至独立 ipset/iptables 子链 XC_NODEGUARD。
+// SplitDisjointElements 将清洗后的条目拆分为纯单 IP 与互不重叠的 CIDR 网段，
+// 既让 nftables 单 IP 走 O(1) hash 集合，又避免旧版 nftables 0.9.x 出现 interval 冲突报错。
+func SplitDisjointElements(elems []string) (ips []string, nets []string) {
+	var parsedNets []netip.Prefix
+	var parsedIPs []netip.Addr
+
+	for _, raw := range elems {
+		if strings.Contains(raw, "/") {
+			if p, err := netip.ParsePrefix(raw); err == nil {
+				parsedNets = append(parsedNets, p.Masked())
+			}
+		} else {
+			if a, err := netip.ParseAddr(raw); err == nil {
+				parsedIPs = append(parsedIPs, a.Unmap())
+			}
+		}
+	}
+
+	sort.Slice(parsedNets, func(i, j int) bool {
+		if parsedNets[i].Bits() != parsedNets[j].Bits() {
+			return parsedNets[i].Bits() < parsedNets[j].Bits()
+		}
+		return parsedNets[i].Addr().Less(parsedNets[j].Addr())
+	})
+	var keptNets []netip.Prefix
+	for _, cand := range parsedNets {
+		covered := false
+		for _, prev := range keptNets {
+			if prev.Contains(cand.Addr()) && prev.Bits() <= cand.Bits() {
+				covered = true
+				break
+			}
+		}
+		if !covered {
+			keptNets = append(keptNets, cand)
+			nets = append(nets, cand.String())
+		}
+	}
+
+	for _, ip := range parsedIPs {
+		covered := false
+		for _, p := range keptNets {
+			if p.Contains(ip) {
+				covered = true
+				break
+			}
+		}
+		if !covered {
+			ips = append(ips, ip.String())
+		}
+	}
+	sort.Strings(ips)
+	sort.Strings(nets)
+	return ips, nets
+}
+
+// ApplyBlocklist 更新内存封禁表，并在 Linux 上优先原子同步至原生 nftables（表 inet xc_nodeguard），
+// 若无 nftables 则自动回退至 ipset/iptables（链 XC_NODEGUARD），均不可用时优雅降级为内存拦截。
 func ApplyBlocklist(rawEntries []string, protectedRaw []string) {
 	addrs, prefixes, v4Elems, v6Elems := SanitizeBlocklist(rawEntries, protectedRaw)
 
@@ -258,14 +322,31 @@ func ApplyBlocklist(rawEntries []string, protectedRaw []string) {
 	if len(v4Elems) == 0 && len(v6Elems) == 0 && !wasConfigured {
 		return
 	}
-	if err := syncLinuxIpsetFirewall(v4Elems, v6Elems); err != nil {
-		log.WithField("err", err).Debug("NodeGuard 内核 ipset 防火墙同步降级为内存模式")
+
+	backend, err := syncLinuxKernelFirewall(v4Elems, v6Elems)
+	if err != nil {
+		log.WithField("err", err).Debug("NodeGuard 内核防火墙同步降级为内存模式")
 		return
 	}
 	globalBlocker.mu.Lock()
 	globalBlocker.fwConfigured = true
+	globalBlocker.fwBackend = backend
 	globalBlocker.mu.Unlock()
-	log.Infof("NodeGuard 节点机联防黑名单已同步：IPv4 %d 条，IPv6 %d 条", len(v4Elems), len(v6Elems))
+	log.Infof("NodeGuard 节点机联防黑名单已同步（引擎 %s）：IPv4 %d 条，IPv6 %d 条", backend, len(v4Elems), len(v6Elems))
+}
+
+func syncLinuxKernelFirewall(v4Elems, v6Elems []string) (string, error) {
+	var nftErr error
+	if err := syncLinuxNftFirewall(v4Elems, v6Elems); err == nil {
+		return "nft", nil
+	} else {
+		nftErr = err
+	}
+	if err := syncLinuxIpsetFirewall(v4Elems, v6Elems); err == nil {
+		return "ipset", nil
+	} else {
+		return "", fmt.Errorf("nft(%v); ipset(%v)", nftErr, err)
+	}
 }
 
 // GetFirewallStatus 采样本机防火墙引擎、生效规则数及累计丢包统计。
@@ -273,6 +354,7 @@ func GetFirewallStatus() FirewallStatus {
 	globalBlocker.mu.RLock()
 	rules := len(globalBlocker.addrs) + len(globalBlocker.prefixes)
 	fwOn := globalBlocker.fwConfigured
+	backend := globalBlocker.fwBackend
 	globalBlocker.mu.RUnlock()
 
 	memDrops := globalBlocker.memDrops.Load()
@@ -282,17 +364,165 @@ func GetFirewallStatus() FirewallStatus {
 		DroppedPackets: memDrops,
 	}
 	if fwOn {
-		st.Backend = "ipset"
+		if backend == "" {
+			backend = "ipset"
+		}
+		st.Backend = backend
 		if runtime.GOOS == "linux" {
-			p4, b4 := readIptChainDrops("iptables")
-			p6, b6 := readIptChainDrops("ip6tables")
-			st.DroppedPackets = memDrops + p4 + p6
-			st.DroppedBytes = b4 + b6
+			switch backend {
+			case "nft":
+				pkts, bytesCnt := readNftChainDrops()
+				st.DroppedPackets = memDrops + pkts
+				st.DroppedBytes = bytesCnt
+			default:
+				p4, b4 := readIptChainDrops("iptables")
+				p6, b6 := readIptChainDrops("ip6tables")
+				st.DroppedPackets = memDrops + p4 + p6
+				st.DroppedBytes = b4 + b6
+			}
 		}
 	} else if rules > 0 {
 		st.Backend = "memory"
 	}
 	return st
+}
+
+// BuildNftFlushAndFillScript 构造单事务原子刷新四个 nftables 集合的脚本（保留链和 counter 计数不清零）。
+func BuildNftFlushAndFillScript(v4Elems, v6Elems []string) string {
+	v4IPs, v4Nets := SplitDisjointElements(v4Elems)
+	v6IPs, v6Nets := SplitDisjointElements(v6Elems)
+
+	var sb strings.Builder
+	writeSet := func(setName string, items []string) {
+		fmt.Fprintf(&sb, "flush set inet %s %s\n", nftTableName, setName)
+		const chunkSize = 256
+		for i := 0; i < len(items); i += chunkSize {
+			end := i + chunkSize
+			if end > len(items) {
+				end = len(items)
+			}
+			fmt.Fprintf(&sb, "add element inet %s %s { %s }\n", nftTableName, setName, strings.Join(items[i:end], ", "))
+		}
+	}
+	writeSet(nftSetV4IP, v4IPs)
+	writeSet(nftSetV4Net, v4Nets)
+	writeSet(nftSetV6IP, v6IPs)
+	writeSet(nftSetV6Net, v6Nets)
+	return sb.String()
+}
+
+func runNftScript(nftBin, script string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, nftBin, "-f", "-")
+	cmd.Stdin = strings.NewReader(script)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("%v (%s)", err, strings.TrimSpace(stderr.String()))
+	}
+	return nil
+}
+
+func ensureNftTableAndChain(nftBin string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, nftBin, "list", "table", "inet", nftTableName).CombinedOutput()
+	if err == nil {
+		text := string(out)
+		if strings.Contains(text, nftSetV4IP) &&
+			strings.Contains(text, nftSetV4Net) &&
+			strings.Contains(text, nftSetV6IP) &&
+			strings.Contains(text, nftSetV6Net) &&
+			strings.Contains(text, "chain "+nftChainName) &&
+			strings.Contains(text, "@"+nftSetV4IP) {
+			return nil
+		}
+		_ = exec.Command(nftBin, "delete", "table", "inet", nftTableName).Run()
+	}
+
+	initScript := fmt.Sprintf(`add table inet %s
+add set inet %s %s { type ipv4_addr; }
+add set inet %s %s { type ipv4_addr; flags interval; }
+add set inet %s %s { type ipv6_addr; }
+add set inet %s %s { type ipv6_addr; flags interval; }
+add chain inet %s %s { type filter hook input priority -10; policy accept; }
+add rule inet %s %s iifname "lo" return
+add rule inet %s %s tcp dport 22 return
+add rule inet %s %s ip saddr @%s counter drop
+add rule inet %s %s ip saddr @%s counter drop
+add rule inet %s %s ip6 saddr @%s counter drop
+add rule inet %s %s ip6 saddr @%s counter drop
+`,
+		nftTableName,
+		nftTableName, nftSetV4IP,
+		nftTableName, nftSetV4Net,
+		nftTableName, nftSetV6IP,
+		nftTableName, nftSetV6Net,
+		nftTableName, nftChainName,
+		nftTableName, nftChainName,
+		nftTableName, nftChainName,
+		nftTableName, nftChainName, nftSetV4IP,
+		nftTableName, nftChainName, nftSetV4Net,
+		nftTableName, nftChainName, nftSetV6IP,
+		nftTableName, nftChainName, nftSetV6Net,
+	)
+	if err := runNftScript(nftBin, initScript); err != nil {
+		return fmt.Errorf("nft init table: %w", err)
+	}
+	return nil
+}
+
+func syncLinuxNftFirewall(v4Elems, v6Elems []string) error {
+	nftBin, err := exec.LookPath("nft")
+	if err != nil || nftBin == "" {
+		return fmt.Errorf("nft not found")
+	}
+	if err := ensureNftTableAndChain(nftBin); err != nil {
+		return err
+	}
+	script := BuildNftFlushAndFillScript(v4Elems, v6Elems)
+	if err := runNftScript(nftBin, script); err != nil {
+		return fmt.Errorf("nft update sets: %w", err)
+	}
+	return nil
+}
+
+// ParseNftChainDrops 解析 `nft list chain inet xc_nodeguard input` 输出中的 counter packets/bytes drop 统计。
+func ParseNftChainDrops(output string) (uint64, uint64) {
+	var pkts, bytesCnt uint64
+	for _, line := range strings.Split(output, "\n") {
+		if !strings.Contains(line, "drop") || !strings.Contains(line, "counter") {
+			continue
+		}
+		fields := strings.Fields(line)
+		for i := 0; i+4 < len(fields); i++ {
+			if fields[i] == "counter" && fields[i+1] == "packets" && fields[i+3] == "bytes" {
+				if p, err := strconv.ParseUint(fields[i+2], 10, 64); err == nil {
+					pkts += p
+				}
+				if b, err := strconv.ParseUint(fields[i+4], 10, 64); err == nil {
+					bytesCnt += b
+				}
+				break
+			}
+		}
+	}
+	return pkts, bytesCnt
+}
+
+func readNftChainDrops() (uint64, uint64) {
+	nftBin, err := exec.LookPath("nft")
+	if err != nil || nftBin == "" {
+		return 0, 0
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, nftBin, "list", "chain", "inet", nftTableName, nftChainName).Output()
+	if err != nil {
+		return 0, 0
+	}
+	return ParseNftChainDrops(string(out))
 }
 
 func readIptChainDrops(binName string) (uint64, uint64) {
@@ -325,16 +555,25 @@ func readIptChainDrops(binName string) (uint64, uint64) {
 	return pkts, bytesCnt
 }
 
-// FlushBlocklist 退出或停用时清空 ipset 规则，确保节点机不残留拦截规则。
+// FlushBlocklist 退出或停用时清空内核防火墙规则，确保节点机不残留拦截规则。
 func FlushBlocklist() {
 	globalBlocker.mu.Lock()
 	globalBlocker.addrs = make(map[netip.Addr]struct{})
 	globalBlocker.prefixes = nil
 	wasConfigured := globalBlocker.fwConfigured
+	backend := globalBlocker.fwBackend
 	globalBlocker.lastHash = ""
+	globalBlocker.fwConfigured = false
+	globalBlocker.fwBackend = ""
 	globalBlocker.mu.Unlock()
 
 	if runtime.GOOS != "linux" || !wasConfigured {
+		return
+	}
+	if backend == "nft" {
+		if nftBin, err := exec.LookPath("nft"); err == nil && nftBin != "" {
+			_ = exec.Command(nftBin, "delete", "table", "inet", nftTableName).Run()
+		}
 		return
 	}
 	if ipsetPath, err := exec.LookPath("ipset"); err == nil && ipsetPath != "" {
@@ -391,19 +630,15 @@ func atomicUpdateIpset(ipsetBin, setName, family string, elems []string) error {
 }
 
 func ensureIptChain(iptBin, setName string) error {
-	// 1. Create dedicated chain idempotently
 	_ = exec.Command(iptBin, "-N", iptChain).Run()
-	// 2. Always allow SSH port 22 inside XC_NODEGUARD as anti-lockout guard
 	if exec.Command(iptBin, "-C", iptChain, "-p", "tcp", "--dport", "22", "-j", "RETURN").Run() != nil {
 		_ = exec.Command(iptBin, "-I", iptChain, "1", "-p", "tcp", "--dport", "22", "-j", "RETURN").Run()
 	}
-	// 3. Match ipset src -> DROP
 	if exec.Command(iptBin, "-C", iptChain, "-m", "set", "--match-set", setName, "src", "-j", "DROP").Run() != nil {
 		if out, err := exec.Command(iptBin, "-A", iptChain, "-m", "set", "--match-set", setName, "src", "-j", "DROP").CombinedOutput(); err != nil {
 			return fmt.Errorf("%s append drop: %v (%s)", iptBin, err, strings.TrimSpace(string(out)))
 		}
 	}
-	// 4. Jump from INPUT to XC_NODEGUARD once at top
 	if exec.Command(iptBin, "-C", "INPUT", "-j", iptChain).Run() != nil {
 		if out, err := exec.Command(iptBin, "-I", "INPUT", "1", "-j", iptChain).CombinedOutput(); err != nil {
 			return fmt.Errorf("%s hook INPUT: %v (%s)", iptBin, err, strings.TrimSpace(string(out)))

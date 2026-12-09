@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"regexp"
 	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -121,6 +122,21 @@ func (m *HoneypotManager) stopAllLocked() {
 	}
 }
 
+// ActivePorts 返回当前实际监听成功的 TCP 诱饵端口列表（升序）。
+func (m *HoneypotManager) ActivePorts() []int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if len(m.listeners) == 0 {
+		return nil
+	}
+	out := make([]int, 0, len(m.listeners))
+	for p := range m.listeners {
+		out = append(out, p)
+	}
+	sort.Ints(out)
+	return out
+}
+
 func (m *HoneypotManager) Close() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -147,10 +163,7 @@ func (m *HoneypotManager) acceptLoop(port int, ln net.Listener) {
 					_ = c.Close()
 					<-m.readSem
 				}()
-				_ = c.SetReadDeadline(time.Now().Add(1500 * time.Millisecond))
-				buf := make([]byte, 1024)
-				n, _ := c.Read(buf)
-				uuidStr, metaUA := sniffDecoyPayload(buf[:n])
+				uuidStr, metaUA := handleDecoyConn(c, dstPort)
 				if uuidStr != "" {
 					RecordNodeGuardHitDetailed(remoteIP, uuidStr, dstPort, 0, "honeypot", "honeypot_probe")
 				}
@@ -168,6 +181,143 @@ func (m *HoneypotManager) isExcluded(ip string) bool {
 	_, excluded := m.exclude[ip]
 	m.mu.Unlock()
 	return excluded
+}
+
+// handleDecoyConn 对诱饵 TCP 连接执行轻量化、严格限时的低交互拟真应答（≤2s / ≤2KB），
+// 诱骗自动化扫描器吐出客户端 Banner、Redis AUTH 或 HTTP 探测路径，同时完整保留 TLS SNI / VLESS 金丝雀嗅探。
+func handleDecoyConn(c net.Conn, dstPort int) (string, string) {
+	_ = c.SetDeadline(time.Now().Add(2 * time.Second))
+	buf := make([]byte, 2048)
+
+	// Server-speaks-first protocols (SSH / Telnet decoys)
+	switch dstPort {
+	case 2222, 2200, 2022, 22222:
+		_, _ = c.Write([]byte("SSH-2.0-OpenSSH_8.9p1 Ubuntu-3ubuntu0.10\r\n"))
+		_ = c.SetReadDeadline(time.Now().Add(1200 * time.Millisecond))
+		n, _ := c.Read(buf)
+		uuidStr, metaUA := sniffDecoyPayload(buf[:n])
+		if metaUA == "" && n > 0 {
+			line := strings.TrimSpace(strings.SplitN(string(buf[:n]), "\n", 2)[0])
+			line = sanitizeBannerText(line, 120)
+			if line != "" {
+				metaUA = "ssh_banner:" + line
+			}
+		}
+		return uuidStr, metaUA
+	case 2323:
+		_, _ = c.Write([]byte("\r\nUbuntu 22.04.4 LTS\r\nlogin: "))
+		_ = c.SetReadDeadline(time.Now().Add(1200 * time.Millisecond))
+		n, _ := c.Read(buf)
+		uuidStr, metaUA := sniffDecoyPayload(buf[:n])
+		if metaUA == "" && n > 0 {
+			line := sanitizeBannerText(strings.TrimSpace(string(buf[:n])), 80)
+			if line != "" {
+				metaUA = "telnet_in:" + line
+			}
+		}
+		return uuidStr, metaUA
+	}
+
+	// Client-speaks-first protocols (TLS / VLESS / Redis / HTTP / generic)
+	_ = c.SetReadDeadline(time.Now().Add(1400 * time.Millisecond))
+	n, _ := c.Read(buf)
+	if n <= 0 {
+		return "", ""
+	}
+	data := buf[:n]
+	uuidStr, metaUA := sniffDecoyPayload(data)
+
+	// Never send plaintext reply to TLS ClientHello (0x16 0x03)
+	if len(data) >= 2 && data[0] == 0x16 && data[1] == 0x03 {
+		return uuidStr, metaUA
+	}
+
+	// Redis decoy interactive reply
+	if dstPort == 6379 || dstPort == 6380 {
+		_, _ = c.Write([]byte("-NOAUTH Authentication required.\r\n"))
+		_ = c.SetReadDeadline(time.Now().Add(600 * time.Millisecond))
+		buf2 := make([]byte, 512)
+		n2, _ := c.Read(buf2)
+		firstCmd := sanitizeBannerText(strings.ReplaceAll(string(data), "\r\n", " "), 90)
+		if n2 > 0 {
+			secondCmd := sanitizeBannerText(strings.ReplaceAll(string(buf2[:n2]), "\r\n", " "), 90)
+			if secondCmd != "" {
+				firstCmd = firstCmd + " | " + secondCmd
+			}
+		}
+		if metaUA == "" && firstCmd != "" {
+			metaUA = "redis:" + firstCmd
+		}
+		return uuidStr, metaUA
+	}
+
+	// HTTP / Web probe interactive decoy response
+	if looksLikeHTTP(data) {
+		method, path, ua := parseSimpleHTTPHead(string(data))
+		if strings.Contains(strings.ToLower(path), ".env") || strings.Contains(strings.ToLower(path), ".git") {
+			body := "APP_NAME=EdgeNode\nAPP_ENV=production\nAPI_KEY=xc-decoy-trap-00000000\n"
+			resp := fmt.Sprintf("HTTP/1.1 200 OK\r\nServer: nginx/1.24.0\r\nContent-Type: text/plain\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s", len(body), body)
+			_, _ = c.Write([]byte(resp))
+		} else {
+			body := "<!doctype html><html><head><title>System Console</title></head><body><h3>Admin Login</h3><form method=post action=/login><input name=user><input type=password name=pass><button>Sign In</button></form></body></html>"
+			resp := fmt.Sprintf("HTTP/1.1 200 OK\r\nServer: nginx/1.24.0\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s", len(body), body)
+			_, _ = c.Write([]byte(resp))
+		}
+		if uuidStr == "" {
+			summary := strings.TrimSpace(method + " " + path)
+			if ua != "" {
+				summary += " | UA:" + ua
+			}
+			metaUA = sanitizeBannerText("http:"+summary, 180)
+		}
+		return uuidStr, metaUA
+	}
+
+	return uuidStr, metaUA
+}
+
+func looksLikeHTTP(b []byte) bool {
+	for _, prefix := range []string{"GET ", "POST ", "HEAD ", "PUT ", "OPTIONS ", "DELETE ", "CONNECT "} {
+		if len(b) >= len(prefix) && string(b[:len(prefix)]) == prefix {
+			return true
+		}
+	}
+	return false
+}
+
+func parseSimpleHTTPHead(raw string) (string, string, string) {
+	lines := strings.Split(raw, "\n")
+	var method, path, ua string
+	if len(lines) > 0 {
+		parts := strings.Fields(strings.TrimSpace(lines[0]))
+		if len(parts) >= 2 {
+			method = parts[0]
+			path = parts[1]
+		}
+	}
+	for _, ln := range lines[1:] {
+		low := strings.ToLower(strings.TrimSpace(ln))
+		if strings.HasPrefix(low, "user-agent:") {
+			ua = strings.TrimSpace(ln[len("user-agent:"):])
+			break
+		}
+	}
+	return method, path, ua
+}
+
+func sanitizeBannerText(s string, maxLen int) string {
+	var sb strings.Builder
+	for _, r := range s {
+		if r >= 32 && r <= 126 {
+			sb.WriteRune(r)
+		} else if r == '\t' || r == ' ' {
+			sb.WriteByte(' ')
+		}
+		if sb.Len() >= maxLen {
+			break
+		}
+	}
+	return strings.TrimSpace(sb.String())
 }
 
 // sniffDecoyPayload 从诱饵端口首包中提取金丝雀 UUID 与握手特征：

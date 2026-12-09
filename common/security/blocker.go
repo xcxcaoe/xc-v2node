@@ -2,6 +2,7 @@ package security
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
@@ -10,8 +11,11 @@ import (
 	"os/exec"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	log "github.com/sirupsen/logrus"
 )
@@ -29,6 +33,15 @@ type blocklistState struct {
 	prefixes     []netip.Prefix
 	lastHash     string
 	fwConfigured bool
+	memDrops     atomic.Uint64
+}
+
+// FirewallStatus 描述本机 NodeGuard 防火墙联防实时运行态势（用于心跳可视化回传）。
+type FirewallStatus struct {
+	Backend        string `json:"backend"`
+	RulesCount     int    `json:"rules_count"`
+	DroppedPackets uint64 `json:"dropped_packets"`
+	DroppedBytes   uint64 `json:"dropped_bytes"`
 }
 
 var globalBlocker = &blocklistState{
@@ -45,10 +58,12 @@ func IsBlockedIP(raw string) bool {
 	globalBlocker.mu.RLock()
 	defer globalBlocker.mu.RUnlock()
 	if _, ok := globalBlocker.addrs[addr]; ok {
+		globalBlocker.memDrops.Add(1)
 		return true
 	}
 	for _, p := range globalBlocker.prefixes {
 		if p.Contains(addr) {
+			globalBlocker.memDrops.Add(1)
 			return true
 		}
 	}
@@ -251,6 +266,63 @@ func ApplyBlocklist(rawEntries []string, protectedRaw []string) {
 	globalBlocker.fwConfigured = true
 	globalBlocker.mu.Unlock()
 	log.Infof("NodeGuard 节点机联防黑名单已同步：IPv4 %d 条，IPv6 %d 条", len(v4Elems), len(v6Elems))
+}
+
+// GetFirewallStatus 采样本机防火墙引擎、生效规则数及累计丢包统计。
+func GetFirewallStatus() FirewallStatus {
+	globalBlocker.mu.RLock()
+	rules := len(globalBlocker.addrs) + len(globalBlocker.prefixes)
+	fwOn := globalBlocker.fwConfigured
+	globalBlocker.mu.RUnlock()
+
+	memDrops := globalBlocker.memDrops.Load()
+	st := FirewallStatus{
+		Backend:        "off",
+		RulesCount:     rules,
+		DroppedPackets: memDrops,
+	}
+	if fwOn {
+		st.Backend = "ipset"
+		if runtime.GOOS == "linux" {
+			p4, b4 := readIptChainDrops("iptables")
+			p6, b6 := readIptChainDrops("ip6tables")
+			st.DroppedPackets = memDrops + p4 + p6
+			st.DroppedBytes = b4 + b6
+		}
+	} else if rules > 0 {
+		st.Backend = "memory"
+	}
+	return st
+}
+
+func readIptChainDrops(binName string) (uint64, uint64) {
+	bin, err := exec.LookPath(binName)
+	if err != nil || bin == "" {
+		return 0, 0
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, bin, "-L", iptChain, "-nvx").Output()
+	if err != nil {
+		return 0, 0
+	}
+	var pkts, bytesCnt uint64
+	for _, line := range strings.Split(string(out), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 3 {
+			continue
+		}
+		if fields[2] != "DROP" {
+			continue
+		}
+		if p, err := strconv.ParseUint(fields[0], 10, 64); err == nil {
+			pkts += p
+		}
+		if b, err := strconv.ParseUint(fields[1], 10, 64); err == nil {
+			bytesCnt += b
+		}
+	}
+	return pkts, bytesCnt
 }
 
 // FlushBlocklist 退出或停用时清空 ipset 规则，确保节点机不残留拦截规则。

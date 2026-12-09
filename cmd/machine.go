@@ -10,6 +10,8 @@ import (
 	"os"
 	"os/signal"
 	"runtime"
+	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -314,8 +316,30 @@ func (r *machineRunner) reportNodes() {
 	}
 }
 
+func (r *machineRunner) refreshClientTelemetry(p *panelState) {
+	fw := security.GetFirewallStatus()
+	eq := map[string]string{
+		"fw_backend": fw.Backend,
+		"fw_rules":   strconv.Itoa(fw.RulesCount),
+		"fw_drops":   strconv.FormatUint(fw.DroppedPackets, 10),
+		"fw_bytes":   strconv.FormatUint(fw.DroppedBytes, 10),
+	}
+	if r.hp != nil {
+		ports := r.hp.ActivePorts()
+		if len(ports) > 0 {
+			ps := make([]string, len(ports))
+			for i, pt := range ports {
+				ps[i] = strconv.Itoa(pt)
+			}
+			eq["hp_ports"] = strings.Join(ps, ",")
+		}
+	}
+	p.client.ExtraQuery = eq
+}
+
 // poll 拉取一个面板的配置，返回是否需要重建节点。
 func (r *machineRunner) poll(p *panelState) bool {
+	r.refreshClientTelemetry(p)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	cfg, changed, err := p.client.Fetch(ctx)

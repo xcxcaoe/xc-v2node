@@ -153,8 +153,9 @@ func (c *Config) Conf(cred *Credential) *conf.Conf {
 
 // Client 拉取本机配置，支持 ETag。
 type Client struct {
-	Cred    *Credential
-	Version string
+	Cred       *Credential
+	Version    string
+	ExtraQuery map[string]string
 	etag    string
 	last    *Config
 	// 待上报的更新失败原因，面板收到后清除。
@@ -180,6 +181,11 @@ func (c *Client) Report(id int64, err error) {
 // Fetch 拉取配置。changed 为 false 表示与上次相同；面板返回 404 时返回 ErrRevoked。
 func (c *Client) Fetch(ctx context.Context) (cfg *Config, changed bool, err error) {
 	q := url.Values{"version": {c.Version}}
+	for k, v := range c.ExtraQuery {
+		if k != "" && v != "" {
+			q.Set(k, v)
+		}
+	}
 	if c.reportID != 0 {
 		q.Set("update_id", strconv.FormatInt(c.reportID, 10))
 		q.Set("update_error", c.reportErr)

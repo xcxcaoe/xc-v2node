@@ -30,6 +30,7 @@ const (
 	nftSetV4Net   = "block_v4_net"
 	nftSetV6IP    = "block_v6_ip"
 	nftSetV6Net   = "block_v6_net"
+	BlockLogPrefix = "XC_NG_BLK "
 	maxBlockElems = 4096
 )
 
@@ -462,27 +463,32 @@ func ensureNftTableAndChain(nftBin string, action string, forceRebuild bool) err
 			strings.Contains(text, nftSetV6Net) &&
 			strings.Contains(text, "chain "+nftChainName) &&
 			strings.Contains(text, "@"+nftSetV4IP) &&
-			strings.Contains(text, "counter "+wantVerdict) {
+			strings.Contains(text, "counter "+wantVerdict) &&
+			strings.Contains(text, BlockLogPrefix) {
 			return nil
 		}
 		_ = exec.Command(nftBin, "delete", "table", "inet", nftTableName).Run()
 	}
 
-	var ruleLines strings.Builder
-	writeMatchRules := func(addrExpr, setName string) {
-		if action == "reject" {
-			fmt.Fprintf(&ruleLines, "add rule inet %s %s %s @%s meta l4proto tcp counter reject with tcp reset\n", nftTableName, nftChainName, addrExpr, setName)
-			fmt.Fprintf(&ruleLines, "add rule inet %s %s %s @%s counter reject\n", nftTableName, nftChainName, addrExpr, setName)
-		} else {
-			fmt.Fprintf(&ruleLines, "add rule inet %s %s %s @%s counter drop\n", nftTableName, nftChainName, addrExpr, setName)
+	buildInitScript := func(withLog bool) string {
+		var ruleLines strings.Builder
+		writeMatchRules := func(addrExpr, setName string) {
+			if withLog {
+				fmt.Fprintf(&ruleLines, "add rule inet %s %s %s @%s limit rate 3/second burst 6 log prefix \"%s\"\n", nftTableName, nftChainName, addrExpr, setName, BlockLogPrefix)
+			}
+			if action == "reject" {
+				fmt.Fprintf(&ruleLines, "add rule inet %s %s %s @%s meta l4proto tcp counter reject with tcp reset\n", nftTableName, nftChainName, addrExpr, setName)
+				fmt.Fprintf(&ruleLines, "add rule inet %s %s %s @%s counter reject\n", nftTableName, nftChainName, addrExpr, setName)
+			} else {
+				fmt.Fprintf(&ruleLines, "add rule inet %s %s %s @%s counter drop\n", nftTableName, nftChainName, addrExpr, setName)
+			}
 		}
-	}
-	writeMatchRules("ip saddr", nftSetV4IP)
-	writeMatchRules("ip saddr", nftSetV4Net)
-	writeMatchRules("ip6 saddr", nftSetV6IP)
-	writeMatchRules("ip6 saddr", nftSetV6Net)
+		writeMatchRules("ip saddr", nftSetV4IP)
+		writeMatchRules("ip saddr", nftSetV4Net)
+		writeMatchRules("ip6 saddr", nftSetV6IP)
+		writeMatchRules("ip6 saddr", nftSetV6Net)
 
-	initScript := fmt.Sprintf(`add table inet %s
+		return fmt.Sprintf(`add table inet %s
 add set inet %s %s { type ipv4_addr; }
 add set inet %s %s { type ipv4_addr; flags interval; }
 add set inet %s %s { type ipv6_addr; }
@@ -491,18 +497,24 @@ add chain inet %s %s { type filter hook input priority -10; policy accept; }
 add rule inet %s %s iifname "lo" return
 add rule inet %s %s tcp dport 22 return
 %s`,
-		nftTableName,
-		nftTableName, nftSetV4IP,
-		nftTableName, nftSetV4Net,
-		nftTableName, nftSetV6IP,
-		nftTableName, nftSetV6Net,
-		nftTableName, nftChainName,
-		nftTableName, nftChainName,
-		nftTableName, nftChainName,
-		ruleLines.String(),
-	)
-	if err := runNftScript(nftBin, initScript); err != nil {
-		return fmt.Errorf("nft init table: %w", err)
+			nftTableName,
+			nftTableName, nftSetV4IP,
+			nftTableName, nftSetV4Net,
+			nftTableName, nftSetV6IP,
+			nftTableName, nftSetV6Net,
+			nftTableName, nftChainName,
+			nftTableName, nftChainName,
+			nftTableName, nftChainName,
+			ruleLines.String(),
+		)
+	}
+
+	if err := runNftScript(nftBin, buildInitScript(true)); err != nil {
+		// 极少数容器/精简内核未编译 nft_log 时自动回退到纯拦截规则，保证防火墙拒连永不失效
+		_ = exec.Command(nftBin, "delete", "table", "inet", nftTableName).Run()
+		if err2 := runNftScript(nftBin, buildInitScript(false)); err2 != nil {
+			return fmt.Errorf("nft init table: %w (withLog: %v)", err2, err)
+		}
 	}
 	return nil
 }
@@ -679,6 +691,9 @@ func ensureIptChain(iptBin, setName, action string, forceRebuild bool) error {
 			exec.Command(iptBin, "-A", iptChain, "-p", "tcp", "-m", "set", "--match-set", setName, "src", "-j", "TARPIT").Run() == nil {
 			// TARPIT active for TCP; still drop non-TCP below
 		}
+	}
+	if exec.Command(iptBin, "-C", iptChain, "-m", "set", "--match-set", setName, "src", "-m", "limit", "--limit", "3/sec", "--limit-burst", "6", "-j", "LOG", "--log-prefix", BlockLogPrefix).Run() != nil {
+		_ = exec.Command(iptBin, "-A", iptChain, "-m", "set", "--match-set", setName, "src", "-m", "limit", "--limit", "3/sec", "--limit-burst", "6", "-j", "LOG", "--log-prefix", BlockLogPrefix).Run()
 	}
 	if exec.Command(iptBin, "-C", iptChain, "-m", "set", "--match-set", setName, "src", "-j", target).Run() != nil {
 		if out, err := exec.Command(iptBin, "-A", iptChain, "-m", "set", "--match-set", setName, "src", "-j", target).CombinedOutput(); err != nil {

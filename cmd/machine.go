@@ -113,6 +113,7 @@ type machineRunner struct {
 	nodes    *node.Node
 	core     *core.V2Core
 	hp       *security.HoneypotManager
+	blkLog   *security.BlockEventMonitor
 }
 
 func (r *machineRunner) stop() {
@@ -524,7 +525,17 @@ func (r *machineRunner) reportSecurity() {
 	if r.hp != nil {
 		hpEvents = r.hp.DrainHoneypotEvents()
 	}
-	if len(ngHits) == 0 && len(hpEvents) == 0 {
+	var fwBlockEvents []machine.HoneypotEvent
+	if r.blkLog != nil {
+		for _, ev := range r.blkLog.Drain() {
+			fwBlockEvents = append(fwBlockEvents, machine.HoneypotEvent{
+				IP:         ev.IP,
+				Kind:       "fw_block",
+				PathOrPort: fmt.Sprintf("%s:%d:%d:%d", ev.Proto, ev.DstPort, ev.Count, ev.LastTs),
+			})
+		}
+	}
+	if len(ngHits) == 0 && len(hpEvents) == 0 && len(fwBlockEvents) == 0 {
 		return
 	}
 	for _, p := range r.panels {
@@ -538,10 +549,17 @@ func (r *machineRunner) reportSecurity() {
 			}
 			cancel()
 		}
+		var batch []machine.HoneypotEvent
 		if len(hpEvents) > 0 && p.cfg.Honeypot != nil && p.cfg.Honeypot.Enabled {
+			batch = append(batch, hpEvents...)
+		}
+		if len(fwBlockEvents) > 0 {
+			batch = append(batch, fwBlockEvents...)
+		}
+		if len(batch) > 0 {
 			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-			if err := p.client.ReportHoneypot(ctx, hpEvents); err != nil {
-				log.WithField("err", err).Warnf("向面板 %s 上报蜜罐事件失败", p.client.Cred.Panel)
+			if err := p.client.ReportHoneypot(ctx, batch); err != nil {
+				log.WithField("err", err).Warnf("向面板 %s 上报安全拒连/蜜罐事件失败", p.client.Cred.Panel)
 			}
 			cancel()
 		}
@@ -549,7 +567,13 @@ func (r *machineRunner) reportSecurity() {
 }
 
 func machineHandle(creds []machine.Stored, confPath string, watchFile bool) {
-	r := &machineRunner{confPath: confPath, reloadCh: make(chan struct{}, 1), hp: security.NewHoneypotManager()}
+	r := &machineRunner{
+		confPath: confPath,
+		reloadCh: make(chan struct{}, 1),
+		hp:       security.NewHoneypotManager(),
+		blkLog:   security.NewBlockEventMonitor(),
+	}
+	defer r.blkLog.Close()
 	defer r.hp.Close()
 	defer security.FlushBlocklist()
 	for _, s := range creds {

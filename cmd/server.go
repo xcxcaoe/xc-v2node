@@ -11,6 +11,7 @@ import (
 
 	log "github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
+	"github.com/wyx2685/v2node/common/security"
 	"github.com/wyx2685/v2node/conf"
 	"github.com/wyx2685/v2node/core"
 	"github.com/wyx2685/v2node/limiter"
@@ -121,6 +122,7 @@ func serverHandle(_ *cobra.Command, _ []string) {
 		return
 	}
 	log.Info("Nodes started")
+	syncStaticNodeFirewallPorts(nodes)
 	if watch {
 		// On file change, just signal reload; do not run reload concurrently here
 		err = c.Watch(config, func() {
@@ -216,7 +218,27 @@ func reload(config string, nodes **node.Node, v2core **core.V2Core) error {
 
 	*nodes = newNodes
 	*v2core = newCore
+	syncStaticNodeFirewallPorts(newNodes)
 
 	runtime.GC()
 	return nil
+}
+
+func syncStaticNodeFirewallPorts(n *node.Node) {
+	if n == nil {
+		return
+	}
+	var inputs []security.NodePortInput
+	for _, info := range n.NodeInfos {
+		if info == nil || info.Common == nil || info.Common.ServerPort <= 0 {
+			continue
+		}
+		inputs = append(inputs, security.NodePortInput{
+			Protocol:   info.Type,
+			Network:    info.Common.Network,
+			ServerPort: info.Common.ServerPort,
+			HopPorts:   info.Common.HopPorts,
+		})
+	}
+	security.SyncNodeFirewallPorts(inputs, nil)
 }

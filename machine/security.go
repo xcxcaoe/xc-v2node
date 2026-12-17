@@ -17,6 +17,8 @@ type HoneypotConfig struct {
 	TCPPorts         []int    `json:"tcp_ports"`
 	ExcludeIPs       []string `json:"exclude_ips"`
 	BlockIPs         []string `json:"block_ips,omitempty"`
+	BlockAction      string   `json:"block_action,omitempty"`
+	TarpitSeconds    int      `json:"tarpit_seconds,omitempty"`
 }
 
 // NodeGuardHit 节点入口被拒连接（无效 UUID 爆破探测）记录。

@@ -292,7 +292,30 @@ func (r *machineRunner) apply() {
 		}
 	}
 	log.Infof("已启动 %d 个节点（共 %d 个）", started, len(items))
+	r.syncFirewallPorts()
 	r.reportNodes()
+}
+
+func (r *machineRunner) syncFirewallPorts() {
+	var inputs []security.NodePortInput
+	if r.nodes != nil {
+		for _, info := range r.nodes.NodeInfos {
+			if info == nil || info.Common == nil || info.Common.ServerPort <= 0 {
+				continue
+			}
+			inputs = append(inputs, security.NodePortInput{
+				Protocol:   info.Type,
+				Network:    info.Common.Network,
+				ServerPort: info.Common.ServerPort,
+				HopPorts:   info.Common.HopPorts,
+			})
+		}
+	}
+	var extraTCP []int
+	if r.hp != nil {
+		extraTCP = r.hp.ActivePorts()
+	}
+	security.SyncNodeFirewallPorts(inputs, extraTCP)
 }
 
 func (r *machineRunner) ownerName(owner int) string {
@@ -460,14 +483,25 @@ func (r *machineRunner) applyHoneypot() {
 		merged.TCPPorts = append(merged.TCPPorts, h.TCPPorts...)
 		merged.ExcludeIPs = append(merged.ExcludeIPs, h.ExcludeIPs...)
 		merged.BlockIPs = append(merged.BlockIPs, h.BlockIPs...)
+		if strings.TrimSpace(h.BlockAction) != "" {
+			merged.BlockAction = strings.TrimSpace(h.BlockAction)
+		}
+		if h.TarpitSeconds > 0 {
+			merged.TarpitSeconds = h.TarpitSeconds
+		}
 	}
 	r.hp.Apply(merged)
+	r.syncFirewallPorts()
 
 	// Sync NodeGuard cluster firewall blocklist (always protecting panel IPs & exclude_ips)
 	var blockIPs, protectedIPs []string
+	blockAction := "drop"
 	if merged != nil {
 		blockIPs = merged.BlockIPs
 		protectedIPs = append(protectedIPs, merged.ExcludeIPs...)
+		if merged.BlockAction != "" {
+			blockAction = merged.BlockAction
+		}
 	}
 	for _, p := range r.panels {
 		if p == nil || p.client == nil || p.client.Cred == nil {
@@ -481,7 +515,7 @@ func (r *machineRunner) applyHoneypot() {
 			}
 		}
 	}
-	security.ApplyBlocklist(blockIPs, protectedIPs)
+	security.ApplyBlocklistWithAction(blockIPs, protectedIPs, blockAction)
 }
 
 func (r *machineRunner) reportSecurity() {

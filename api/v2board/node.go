@@ -57,6 +57,7 @@ type CommonNode struct {
 	//anytls
 	PaddingScheme []string `json:"padding_scheme,omitempty"`
 	//hysteria hysteria2
+	HopPorts                string `json:"hop_ports"`
 	UpMbps                  int    `json:"up_mbps"`
 	DownMbps                int    `json:"down_mbps"`
 	Obfs                    string `json:"obfs"`

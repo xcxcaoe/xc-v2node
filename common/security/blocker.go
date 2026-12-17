@@ -474,7 +474,7 @@ func ensureNftTableAndChain(nftBin string, action string, forceRebuild bool) err
 		var ruleLines strings.Builder
 		writeMatchRules := func(addrExpr, setName string) {
 			if withLog {
-				fmt.Fprintf(&ruleLines, "add rule inet %s %s %s @%s limit rate 3/second burst 6 log prefix \"%s\"\n", nftTableName, nftChainName, addrExpr, setName, BlockLogPrefix)
+				fmt.Fprintf(&ruleLines, "add rule inet %s %s %s @%s limit rate 3/second burst 6 packets log prefix \"%s\"\n", nftTableName, nftChainName, addrExpr, setName, BlockLogPrefix)
 			}
 			if action == "reject" {
 				fmt.Fprintf(&ruleLines, "add rule inet %s %s %s @%s meta l4proto tcp counter reject with tcp reset\n", nftTableName, nftChainName, addrExpr, setName)

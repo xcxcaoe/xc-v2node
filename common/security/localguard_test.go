@@ -116,3 +116,26 @@ func TestBlockEventMonitorAggregatesMultiPortScanSameIPProto(t *testing.T) {
 		}
 	}
 }
+
+func TestExtractPublicIPsFromTextSkipsPrivateAndNetworkPlaceholders(t *testing.T) {
+	sample := `
+nameserver 127.0.0.1
+server=/netflix.com/185.151.146.196
+{"address":"104.234.0.254","backup":"154.16.183.41","lan":"192.168.1.10","net":"192.133.76.0"}
+`
+	ips := ExtractPublicIPsFromText(sample)
+	got := make(map[string]bool)
+	for _, a := range ips {
+		got[a.String()] = true
+	}
+	for _, want := range []string{"185.151.146.196", "104.234.0.254", "154.16.183.41"} {
+		if !got[want] {
+			t.Fatalf("missing expected unlock IP %s in %v", want, got)
+		}
+	}
+	for _, forbid := range []string{"127.0.0.1", "192.168.1.10", "192.133.76.0"} {
+		if got[forbid] {
+			t.Fatalf("unexpected private/network IP %s leaked into %v", forbid, got)
+		}
+	}
+}

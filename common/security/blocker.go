@@ -8,7 +8,9 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"os"
 	"os/exec"
+	"regexp"
 	"runtime"
 	"sort"
 	"strconv"
@@ -110,6 +112,87 @@ func localInterfaceIPs() []netip.Addr {
 	return out
 }
 
+var (
+	localDnsIPCacheMu sync.Mutex
+	localDnsIPCacheAt time.Time
+	localDnsIPCache   []netip.Addr
+	ipv4ExtractRe     = regexp.MustCompile(`\b(?:\d{1,3}\.){3}\d{1,3}\b`)
+)
+
+// ExtractPublicIPsFromText 从配置文本（resolv.conf / dnsmasq / Glass Prism JSON）安全提取全部有效公网 IP。
+func ExtractPublicIPsFromText(text string) []netip.Addr {
+	if text == "" {
+		return nil
+	}
+	seen := make(map[netip.Addr]struct{})
+	for _, raw := range ipv4ExtractRe.FindAllString(text, 2048) {
+		a, err := netip.ParseAddr(raw)
+		if err != nil {
+			continue
+		}
+		a = a.Unmap()
+		if !IsPublicIP(a.String()) {
+			continue
+		}
+		// 跳过网络号占位符（如 .0 结尾多为路由段而非单机解锁服务器）
+		if a.Is4() {
+			b := a.As4()
+			if b[3] == 0 || b[3] == 255 {
+				continue
+			}
+		}
+		seen[a] = struct{}{}
+	}
+	out := make([]netip.Addr, 0, len(seen))
+	for a := range seen {
+		out = append(out, a)
+	}
+	return out
+}
+
+// localDnsUnlockIPs 自动扫描本机 /etc/resolv.conf 与 Glass Prism DNS 解锁配置中的所有解锁/分流服务器 IP，
+// 确保现有及未来任意新增的 DNS 解锁服务器永不被节点机防火墙或动态黑洞误杀（30 秒缓存零开销）。
+func localDnsUnlockIPs() []netip.Addr {
+	if runtime.GOOS != "linux" {
+		return nil
+	}
+	localDnsIPCacheMu.Lock()
+	defer localDnsIPCacheMu.Unlock()
+	if time.Since(localDnsIPCacheAt) < 30*time.Second && localDnsIPCache != nil {
+		return append([]netip.Addr(nil), localDnsIPCache...)
+	}
+	paths := []string{
+		"/etc/resolv.conf",
+		"/etc/prismdns/dnsmasq-routes.conf",
+		"/etc/prismdns/client-egress-policy.json",
+		"/var/lib/prismdns/bootstrap.json",
+		"/var/lib/prism-enhancer/ip-configs.json",
+		"/var/lib/prism-enhancer/transports.json",
+		"/var/lib/prism-enhancer/failover-rules.json",
+	}
+	seen := make(map[netip.Addr]struct{})
+	for _, p := range paths {
+		fi, err := os.Stat(p)
+		if err != nil || fi.IsDir() || fi.Size() <= 0 || fi.Size() > 2*1024*1024 {
+			continue
+		}
+		b, err := os.ReadFile(p)
+		if err != nil {
+			continue
+		}
+		for _, a := range ExtractPublicIPsFromText(string(b)) {
+			seen[a] = struct{}{}
+		}
+	}
+	out := make([]netip.Addr, 0, len(seen))
+	for a := range seen {
+		out = append(out, a)
+	}
+	localDnsIPCache = out
+	localDnsIPCacheAt = time.Now()
+	return append([]netip.Addr(nil), out...)
+}
+
 func buildProtectedSet(protectedRaw []string) []netip.Addr {
 	seen := make(map[netip.Addr]struct{})
 	add := func(a netip.Addr) {
@@ -119,6 +202,9 @@ func buildProtectedSet(protectedRaw []string) []netip.Addr {
 		}
 	}
 	for _, a := range localInterfaceIPs() {
+		add(a)
+	}
+	for _, a := range localDnsUnlockIPs() {
 		add(a)
 	}
 	for _, raw := range protectedRaw {
@@ -329,7 +415,11 @@ func TriggerLocalBlockSync() {
 // ApplyBlocklistWithAction 更新内存封禁表并按指定动作（drop / reject / tarpit）原子同步内核防火墙。
 func ApplyBlocklistWithAction(rawEntries []string, protectedRaw []string, action string) {
 	act := normalizeBlockAction(action)
-	SetLocalGuardProtected(protectedRaw)
+	mergedProtected := append([]string(nil), protectedRaw...)
+	for _, a := range localDnsUnlockIPs() {
+		mergedProtected = append(mergedProtected, a.String())
+	}
+	SetLocalGuardProtected(mergedProtected)
 
 	merged := make([]string, 0, len(rawEntries)+64)
 	merged = append(merged, rawEntries...)
@@ -497,6 +587,7 @@ func ensureNftTableAndChain(nftBin string, action string, forceRebuild bool) err
 			strings.Contains(text, nftSetV6IP) &&
 			strings.Contains(text, nftSetV6Net) &&
 			strings.Contains(text, "chain "+nftChainName) &&
+			strings.Contains(text, "ct state established,related") &&
 			strings.Contains(text, "@"+nftSetV4IP) &&
 			strings.Contains(text, "counter "+wantVerdict) &&
 			strings.Contains(text, BlockLogPrefix) {
@@ -529,6 +620,7 @@ add set inet %s %s { type ipv4_addr; flags interval; }
 add set inet %s %s { type ipv6_addr; }
 add set inet %s %s { type ipv6_addr; flags interval; }
 add chain inet %s %s { type filter hook input priority -10; policy accept; }
+add rule inet %s %s ct state established,related return
 add rule inet %s %s iifname "lo" return
 add rule inet %s %s tcp dport 22 return
 %s`,
@@ -537,6 +629,7 @@ add rule inet %s %s tcp dport 22 return
 			nftTableName, nftSetV4Net,
 			nftTableName, nftSetV6IP,
 			nftTableName, nftSetV6Net,
+			nftTableName, nftChainName,
 			nftTableName, nftChainName,
 			nftTableName, nftChainName,
 			nftTableName, nftChainName,
@@ -717,6 +810,14 @@ func ensureIptChain(iptBin, setName, action string, forceRebuild bool) error {
 	}
 	if exec.Command(iptBin, "-C", iptChain, "-p", "tcp", "--dport", "22", "-j", "RETURN").Run() != nil {
 		_ = exec.Command(iptBin, "-I", iptChain, "1", "-p", "tcp", "--dport", "22", "-j", "RETURN").Run()
+	}
+	// 强制放行所有由本机主动发起的合法出站连接回包（DNS解锁机/Google/CF/外部API回包永不误杀）
+	if exec.Command(iptBin, "-C", iptChain, "-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", "RETURN").Run() != nil {
+		if exec.Command(iptBin, "-I", iptChain, "1", "-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", "RETURN").Run() != nil {
+			if exec.Command(iptBin, "-C", iptChain, "-m", "state", "--state", "ESTABLISHED,RELATED", "-j", "RETURN").Run() != nil {
+				_ = exec.Command(iptBin, "-I", iptChain, "1", "-m", "state", "--state", "ESTABLISHED,RELATED", "-j", "RETURN").Run()
+			}
+		}
 	}
 	target := "DROP"
 	if action == "reject" {

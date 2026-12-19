@@ -366,10 +366,18 @@ EOF
         else
             systemctl restart v2node
         fi
-        sleep 2
+        sleep 4
         check_status
         if [[ $? == 0 ]]; then
             echo -e "${green}v2node 已以节点机模式启动，节点配置由面板下发（已接入的其它面板保持不变，v2node unenroll 可查看或移除）${plain}"
+            if command -v journalctl >/dev/null 2>&1; then
+                _err_lines=$(journalctl -u v2node --since "30 seconds ago" --no-pager 2>/dev/null | grep -E "未启动|address already in use|bind:" | tail -n 5 || true)
+                if [[ -n "$_err_lines" ]]; then
+                    echo -e "${red}⚠ 检测到节点启动异常（端口冲突或配置错误），请立即检查：${plain}"
+                    echo -e "${yellow}${_err_lines}${plain}"
+                    echo -e "${yellow}可运行 ss -tulnp 查看本机占用端口进程，或查看 v2node log 获取详情${plain}"
+                fi
+            fi
         else
             echo -e "${red}v2node 可能启动失败，请使用 v2node log 查看日志信息${plain}"
         fi

@@ -172,24 +172,32 @@ func conflictMsg(it item, p node.Port, by portUse) string {
 	return fmt.Sprintf("端口 %s 已被本机其它面板的节点占用，已跳过", p)
 }
 
-// apply 按 config.json 与各面板当前配置重建全部节点。
-func (r *machineRunner) apply() {
-	r.stop()
-	base := conf.New()
-	if r.file != nil {
-		cp := *r.file
-		base = &cp
+// normalizePanelHost 归一化面板 URL 用于同面板比对（忽略末尾斜杠与大小写）。
+func normalizePanelHost(raw string) string {
+	s := strings.TrimSpace(strings.ToLower(raw))
+	s = strings.TrimRight(s, "/")
+	if u, err := url.Parse(s); err == nil && u.Host != "" {
+		return strings.ToLower(u.Host)
 	}
-	var items []item
-	levels := []string{}
-	if r.file != nil {
-		levels = append(levels, r.file.LogConfig.Level)
-		for _, nc := range r.file.NodeConfigs {
-			items = append(items, item{owner: -1, cfg: nc})
+	return s
+}
+
+// collectManagedItems 汇总所有待启动节点：
+// 1. 节点机模式（面板动态下发）始终拥有最高优先级，排在最前；
+// 2. 自动跳过 /etc/v2node/config.json 中指向「同一已接入面板」的历史僵尸静态节点，防止换机/重装后抢占业务端口；
+// 3. 指向不同面板的静态节点排在节点机之后，绝不抢占本机节点机端口。
+func collectManagedItems(panels []*panelState, file *conf.Conf) (items []item, levels []string, skippedLegacy []string) {
+	managedPanelHosts := make(map[string]struct{}, len(panels))
+	for _, p := range panels {
+		if p != nil && p.client != nil {
+			h := normalizePanelHost(p.client.Cred.Panel)
+			if h != "" {
+				managedPanelHosts[h] = struct{}{}
+			}
 		}
 	}
-	for i, p := range r.panels {
-		if p.cfg == nil {
+	for i, p := range panels {
+		if p == nil || p.cfg == nil {
 			continue
 		}
 		levels = append(levels, p.cfg.LogLevel)
@@ -202,6 +210,34 @@ func (r *machineRunner) apply() {
 		for _, nc := range pc.NodeConfigs {
 			items = append(items, item{owner: i, cfg: nc})
 		}
+	}
+	if file != nil {
+		levels = append(levels, file.LogConfig.Level)
+		for _, nc := range file.NodeConfigs {
+			h := normalizePanelHost(nc.APIHost)
+			if h != "" {
+				if _, samePanel := managedPanelHosts[h]; samePanel {
+					skippedLegacy = append(skippedLegacy, fmt.Sprintf("%s #%d", nc.APIHost, nc.NodeID))
+					continue
+				}
+			}
+			items = append(items, item{owner: -1, cfg: nc})
+		}
+	}
+	return items, levels, skippedLegacy
+}
+
+// apply 按各面板节点机配置（最高优先）与异面板 config.json 重建全部节点。
+func (r *machineRunner) apply() {
+	r.stop()
+	base := conf.New()
+	if r.file != nil {
+		cp := *r.file
+		base = &cp
+	}
+	items, levels, skippedLegacy := collectManagedItems(r.panels, r.file)
+	for _, desc := range skippedLegacy {
+		log.Warnf("已自动跳过 /etc/v2node/config.json 中同面板的历史静态节点 %s（节点机模式已接管该面板，防止旧配置抢占端口）", desc)
 	}
 	base.LogConfig.Level = mostVerbose(levels)
 	base.NodeConfigs = nil

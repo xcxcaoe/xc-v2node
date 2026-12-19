@@ -164,6 +164,7 @@ func (m *HoneypotManager) acceptLoop(port int, ln net.Listener) {
 					<-m.readSem
 				}()
 				uuidStr, metaUA := handleDecoyConn(c, dstPort)
+				RecordLocalThreat(remoteIP, "honeypot")
 				if uuidStr != "" {
 					RecordNodeGuardHitDetailed(remoteIP, uuidStr, dstPort, 0, "honeypot", "honeypot_probe")
 				}

@@ -148,11 +148,18 @@ func (t *NodeGuardTee) Handle(msg xlog.Message) {
 		t.inner.Handle(msg)
 	}
 	am, ok := msg.(*xlog.AccessMessage)
-	if !ok || am == nil || am.Status != xlog.AccessRejected {
+	if !ok || am == nil {
 		return
 	}
 	ipStr, remotePort := parseFromAddr(am.From)
 	if !IsPublicIP(ipStr) {
+		return
+	}
+	if am.Status == xlog.AccessAccepted {
+		MarkAuthorizedIP(ipStr)
+		return
+	}
+	if am.Status != xlog.AccessRejected {
 		return
 	}
 	reasonStr := ""
@@ -166,6 +173,7 @@ func (t *NodeGuardTee) Handle(msg xlog.Message) {
 	if resolvedPort == 0 {
 		resolvedPort = dstPort
 	}
+	RecordLocalThreat(ipStr, "nodeguard")
 	RecordNodeGuardHitDetailed(ipStr, uuid, resolvedPort, nodeID, resolvedProto, reasonCode)
 }
 

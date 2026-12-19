@@ -36,8 +36,11 @@ const (
 
 type blocklistState struct {
 	mu           sync.RWMutex
+	fwSyncMu     sync.Mutex
 	addrs        map[netip.Addr]struct{}
 	prefixes     []netip.Prefix
+	lastRaw      []string
+	lastProt     []string
 	lastHash     string
 	lastAction   string
 	fwBackend    string // "", "nft", "ipset"
@@ -64,6 +67,10 @@ func IsBlockedIP(raw string) bool {
 		return false
 	}
 	addr = addr.Unmap()
+	if IsLocallyDropped(addr) {
+		globalBlocker.memDrops.Add(1)
+		return true
+	}
 	globalBlocker.mu.RLock()
 	defer globalBlocker.mu.RUnlock()
 	if _, ok := globalBlocker.addrs[addr]; ok {
@@ -175,11 +182,11 @@ func SanitizeBlocklist(rawEntries []string, protectedRaw []string) (addrs map[ne
 			if !IsPublicIP(addr.String()) {
 				continue
 			}
-			// 严防误封过宽网段（IPv4 最宽 /16，IPv6 最宽 /32）
-			if addr.Is4() && p.Bits() < 16 {
+			// 严防误封过宽网段（与面板高危探测主动防御库对齐：IPv4 最宽 /10，IPv6 最宽 /24；同时严格排除本机/自有入口）
+			if addr.Is4() && p.Bits() < 10 {
 				continue
 			}
-			if addr.Is6() && p.Bits() < 32 {
+			if addr.Is6() && p.Bits() < 24 {
 				continue
 			}
 			if isProtectedPrefix(p) {
@@ -306,10 +313,28 @@ func ApplyBlocklist(rawEntries []string, protectedRaw []string) {
 	ApplyBlocklistWithAction(rawEntries, protectedRaw, "drop")
 }
 
+// TriggerLocalBlockSync 当本机动态黑洞新增威胁 IP 时，异步合并进内核防火墙（零阻塞热生效）。
+func TriggerLocalBlockSync() {
+	globalBlocker.mu.RLock()
+	raw := append([]string(nil), globalBlocker.lastRaw...)
+	prot := append([]string(nil), globalBlocker.lastProt...)
+	act := globalBlocker.lastAction
+	globalBlocker.mu.RUnlock()
+	if act == "" {
+		act = "drop"
+	}
+	go ApplyBlocklistWithAction(raw, prot, act)
+}
+
 // ApplyBlocklistWithAction 更新内存封禁表并按指定动作（drop / reject / tarpit）原子同步内核防火墙。
 func ApplyBlocklistWithAction(rawEntries []string, protectedRaw []string, action string) {
 	act := normalizeBlockAction(action)
-	addrs, prefixes, v4Elems, v6Elems := SanitizeBlocklist(rawEntries, protectedRaw)
+	SetLocalGuardProtected(protectedRaw)
+
+	merged := make([]string, 0, len(rawEntries)+64)
+	merged = append(merged, rawEntries...)
+	merged = append(merged, ActiveLocalDrops()...)
+	addrs, prefixes, v4Elems, v6Elems := SanitizeBlocklist(merged, protectedRaw)
 
 	h := sha256.New()
 	h.Write([]byte(act))
@@ -328,6 +353,8 @@ func ApplyBlocklistWithAction(rawEntries []string, protectedRaw []string, action
 	globalBlocker.mu.Lock()
 	globalBlocker.addrs = addrs
 	globalBlocker.prefixes = prefixes
+	globalBlocker.lastRaw = append([]string(nil), rawEntries...)
+	globalBlocker.lastProt = append([]string(nil), protectedRaw...)
 	changed := globalBlocker.lastHash != digest
 	actionChanged := globalBlocker.lastAction != "" && globalBlocker.lastAction != act
 	wasConfigured := globalBlocker.fwConfigured
@@ -345,6 +372,14 @@ func ApplyBlocklistWithAction(rawEntries []string, protectedRaw []string, action
 		return
 	}
 
+	globalBlocker.fwSyncMu.Lock()
+	defer globalBlocker.fwSyncMu.Unlock()
+	globalBlocker.mu.RLock()
+	isLatest := globalBlocker.lastHash == digest
+	globalBlocker.mu.RUnlock()
+	if !isLatest {
+		return
+	}
 	backend, err := syncLinuxKernelFirewall(v4Elems, v6Elems, act, actionChanged)
 	if err != nil {
 		log.WithField("err", err).Debug("NodeGuard 内核防火墙同步降级为内存模式")

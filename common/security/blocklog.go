@@ -111,11 +111,15 @@ func (m *BlockEventMonitor) Record(ip, proto string, dstPort int, ts int64) {
 	if proto == "" {
 		proto = "OTHER"
 	}
-	key := fmt.Sprintf("%s|%s|%d", ip, proto, dstPort)
+	// 按 ip|proto 聚合（同一扫描器扫几十个随机高位端口就地合并计数，避免上报刷爆面板数据库）
+	key := fmt.Sprintf("%s|%s", ip, proto)
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if existing, ok := m.events[key]; ok {
 		existing.Count++
+		if existing.DstPort == 0 && dstPort > 0 {
+			existing.DstPort = dstPort
+		}
 		if ts > existing.LastTs {
 			existing.LastTs = ts
 		}

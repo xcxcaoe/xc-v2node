@@ -9,9 +9,10 @@ import (
 
 const (
 	localDropTTL            = 30 * time.Minute
+	localNodeGuardDropTTL   = 10 * time.Minute
 	localAuthGraceTTL       = 15 * time.Minute
 	localFailWindow         = 30 * time.Second
-	localFailThreshold      = 8
+	localFailThreshold      = 25
 	maxLocalDropEntries     = 1024
 	maxLocalTrackedFailIPs  = 4096
 )
@@ -118,7 +119,18 @@ func RecordLocalThreat(raw string, source string) bool {
 		return false
 	}
 	a = a.Unmap()
+	// 零窗口期保护：本机自动发现的 DNS/Glass Prism 解锁机 IP 绝不进入本机动态黑洞
+	for _, da := range localDnsUnlockIPs() {
+		if da.Unmap() == a {
+			return false
+		}
+	}
 	now := time.Now()
+
+	dropDur := localDropTTL
+	if source != "honeypot" {
+		dropDur = localNodeGuardDropTTL
+	}
 
 	globalLocalGuard.mu.Lock()
 	if _, ok := globalLocalGuard.localIfaces[a]; ok {
@@ -134,7 +146,7 @@ func RecordLocalThreat(raw string, source string) bool {
 		return false
 	}
 	if curExp, ok := globalLocalGuard.drops[a]; ok && now.Before(curExp) {
-		globalLocalGuard.drops[a] = now.Add(localDropTTL)
+		globalLocalGuard.drops[a] = now.Add(dropDur)
 		globalLocalGuard.mu.Unlock()
 		return false
 	}
@@ -187,7 +199,7 @@ func RecordLocalThreat(raw string, source string) bool {
 			delete(globalLocalGuard.drops, oldestAddr)
 		}
 	}
-	globalLocalGuard.drops[a] = now.Add(localDropTTL)
+	globalLocalGuard.drops[a] = now.Add(dropDur)
 	globalLocalGuard.mu.Unlock()
 
 	TriggerLocalBlockSync()

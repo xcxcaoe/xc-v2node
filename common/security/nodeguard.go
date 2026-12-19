@@ -173,7 +173,10 @@ func (t *NodeGuardTee) Handle(msg xlog.Message) {
 	if resolvedPort == 0 {
 		resolvedPort = dstPort
 	}
-	RecordLocalThreat(ipStr, "nodeguard")
+	// 防误伤：仅对无 UUID 的陌生协议乱扫（非到期/旧订阅用户重连）计入本机动态黑洞阈值；带 UUID 的异常仅上报面板审计
+	if uuid == "" && (reasonCode == "trojan_bad_proto" || reasonCode == "access_rejected" || reasonCode == "auth_rejected" || reasonCode == "hy2_bad_req" || reasonCode == "ss_bad_auth" || reasonCode == "tuic_bad_auth") {
+		RecordLocalThreat(ipStr, "nodeguard")
+	}
 	RecordNodeGuardHitDetailed(ipStr, uuid, resolvedPort, nodeID, resolvedProto, reasonCode)
 }
 

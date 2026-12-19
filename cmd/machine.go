@@ -358,6 +358,9 @@ func (r *machineRunner) refreshClientTelemetry(p *panelState) {
 			eq["hp_ports"] = strings.Join(ps, ",")
 		}
 	}
+	if unlockIPs := security.LocalDnsUnlockIPStrings(); len(unlockIPs) > 0 {
+		eq["unlock_ips"] = strings.Join(unlockIPs, ",")
+	}
 	p.client.ExtraQuery = eq
 }
 

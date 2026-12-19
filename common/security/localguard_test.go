@@ -2,6 +2,7 @@ package security
 
 import (
 	"net/netip"
+	"strings"
 	"testing"
 )
 
@@ -57,7 +58,7 @@ func TestLocalGuardHoneypotImmediateDropAndExemptions(t *testing.T) {
 	}
 }
 
-func TestLocalGuardNodeGuardThresholdTriggersAtEight(t *testing.T) {
+func TestLocalGuardNodeGuardThresholdTriggersAtThreshold(t *testing.T) {
 	ResetLocalGuard()
 	defer ResetLocalGuard()
 
@@ -120,22 +121,48 @@ func TestBlockEventMonitorAggregatesMultiPortScanSameIPProto(t *testing.T) {
 func TestExtractPublicIPsFromTextSkipsPrivateAndNetworkPlaceholders(t *testing.T) {
 	sample := `
 nameserver 127.0.0.1
+nameserver 2606:4700:4700::1111
 server=/netflix.com/185.151.146.196
-{"address":"104.234.0.254","backup":"154.16.183.41","lan":"192.168.1.10","net":"192.133.76.0"}
+{"address":"104.234.0.254","backup":"154.16.183.41","v6":"[2400:6180:0:d0::1234:5678]","lan":"192.168.1.10","ll":"fe80::1","net":"192.133.76.0","net6":"2606:4700::"}
 `
 	ips := ExtractPublicIPsFromText(sample)
 	got := make(map[string]bool)
 	for _, a := range ips {
 		got[a.String()] = true
 	}
-	for _, want := range []string{"185.151.146.196", "104.234.0.254", "154.16.183.41"} {
+	for _, want := range []string{"185.151.146.196", "104.234.0.254", "154.16.183.41", "2606:4700:4700::1111", "2400:6180:0:d0::1234:5678"} {
 		if !got[want] {
 			t.Fatalf("missing expected unlock IP %s in %v", want, got)
 		}
 	}
-	for _, forbid := range []string{"127.0.0.1", "192.168.1.10", "192.133.76.0"} {
+	for _, forbid := range []string{"127.0.0.1", "192.168.1.10", "192.133.76.0", "fe80::1", "2606:4700::"} {
 		if got[forbid] {
 			t.Fatalf("unexpected private/network IP %s leaked into %v", forbid, got)
 		}
+	}
+}
+
+func TestProtectedAssetAlwaysWinsOverBlocklist(t *testing.T) {
+	ResetLocalGuard()
+	defer ResetLocalGuard()
+	defer FlushBlocklist()
+
+	ApplyBlocklistWithAction(
+		[]string{"185.151.146.196", "185.151.146.0/24", "43.132.208.193"},
+		[]string{"185.151.146.196", "23.80.88.6"},
+		"drop",
+	)
+	if IsBlockedIP("185.151.146.196") {
+		t.Fatalf("protected unlock IP 185.151.146.196 must never be blocked")
+	}
+	if !IsBlockedIP("43.132.208.193") {
+		t.Fatalf("attacker IP 43.132.208.193 should still be blocked")
+	}
+	script := BuildNftFlushAndFillScript([]string{"43.132.208.193"}, nil, []string{"185.151.146.196"}, []string{"2606:4700:4700::1111"})
+	if !strings.Contains(script, "add element inet xc_nodeguard allow_v4_ip { 185.151.146.196 }") {
+		t.Fatalf("missing allow_v4_ip in nft script: %s", script)
+	}
+	if !strings.Contains(script, "add element inet xc_nodeguard allow_v6_ip { 2606:4700:4700::1111 }") {
+		t.Fatalf("missing allow_v6_ip in nft script: %s", script)
 	}
 }

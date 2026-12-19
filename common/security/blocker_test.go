@@ -82,6 +82,8 @@ func TestBuildNftFlushAndFillScriptAndParseDrops(t *testing.T) {
 	script := BuildNftFlushAndFillScript(
 		[]string{"1.2.3.4", "35.210.76.225", "35.210.76.0/24"},
 		[]string{"2606:4700:4700::1111", "2001:db8::/32"},
+		[]string{"23.80.88.6"},
+		[]string{"2400:6180:0:d0::1234:5678"},
 	)
 	if !strings.Contains(script, "flush set inet xc_nodeguard block_v4_ip") ||
 		!strings.Contains(script, "add element inet xc_nodeguard block_v4_ip { 1.2.3.4 }") ||

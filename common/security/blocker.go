@@ -10,6 +10,7 @@ import (
 	"net/netip"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"runtime"
 	"sort"
@@ -23,23 +24,29 @@ import (
 )
 
 const (
-	ipsetV4Name   = "xc_ng_v4"
-	ipsetV6Name   = "xc_ng_v6"
-	iptChain      = "XC_NODEGUARD"
-	nftTableName  = "xc_nodeguard"
-	nftChainName  = "input"
-	nftSetV4IP    = "block_v4_ip"
-	nftSetV4Net   = "block_v4_net"
-	nftSetV6IP    = "block_v6_ip"
-	nftSetV6Net   = "block_v6_net"
-	BlockLogPrefix = "XC_NG_BLK "
-	maxBlockElems = 4096
+	ipsetV4Name      = "xc_ng_v4"
+	ipsetV6Name      = "xc_ng_v6"
+	ipsetAllowV4Name = "xc_ng_allow_v4"
+	ipsetAllowV6Name = "xc_ng_allow_v6"
+	iptChain         = "XC_NODEGUARD"
+	nftTableName     = "xc_nodeguard"
+	nftChainName     = "input"
+	nftSetAllowV4    = "allow_v4_ip"
+	nftSetAllowV6    = "allow_v6_ip"
+	nftSetV4IP       = "block_v4_ip"
+	nftSetV4Net      = "block_v4_net"
+	nftSetV6IP       = "block_v6_ip"
+	nftSetV6Net      = "block_v6_net"
+	BlockLogPrefix   = "XC_NG_BLK "
+	maxBlockElems    = 4096
 )
 
 type blocklistState struct {
 	mu           sync.RWMutex
+	applyMu      sync.Mutex
 	fwSyncMu     sync.Mutex
 	addrs        map[netip.Addr]struct{}
+	protected    map[netip.Addr]struct{}
 	prefixes     []netip.Prefix
 	lastRaw      []string
 	lastProt     []string
@@ -59,16 +66,23 @@ type FirewallStatus struct {
 }
 
 var globalBlocker = &blocklistState{
-	addrs: make(map[netip.Addr]struct{}),
+	addrs:     make(map[netip.Addr]struct{}),
+	protected: make(map[netip.Addr]struct{}),
 }
 
-// IsBlockedIP 快速判断单个 IP 是否处于面板联防封禁名单内（内存零锁争用读）。
+// IsBlockedIP 快速判断单个 IP 是否处于面板联防封禁名单内（内存零锁争用读；受保护节点机/解锁机绝对优先放行）。
 func IsBlockedIP(raw string) bool {
 	addr, err := netip.ParseAddr(strings.TrimSpace(raw))
 	if err != nil {
 		return false
 	}
 	addr = addr.Unmap()
+	globalBlocker.mu.RLock()
+	if _, ok := globalBlocker.protected[addr]; ok {
+		globalBlocker.mu.RUnlock()
+		return false
+	}
+	globalBlocker.mu.RUnlock()
 	if IsLocallyDropped(addr) {
 		globalBlocker.memDrops.Add(1)
 		return true
@@ -117,40 +131,67 @@ var (
 	localDnsIPCacheAt time.Time
 	localDnsIPCache   []netip.Addr
 	ipv4ExtractRe     = regexp.MustCompile(`\b(?:\d{1,3}\.){3}\d{1,3}\b`)
+	ipv6ExtractRe     = regexp.MustCompile(`(?i)(?:[0-9a-f]{0,4}:){2,7}[0-9a-f]{0,4}`)
 )
 
-// ExtractPublicIPsFromText 从配置文本（resolv.conf / dnsmasq / Glass Prism JSON）安全提取全部有效公网 IP。
+// ExtractPublicIPsFromText 从配置文本（resolv.conf / dnsmasq / smartdns / Glass Prism JSON）安全提取全部有效公网 IPv4 与 IPv6。
 func ExtractPublicIPsFromText(text string) []netip.Addr {
 	if text == "" {
 		return nil
 	}
 	seen := make(map[netip.Addr]struct{})
-	for _, raw := range ipv4ExtractRe.FindAllString(text, 2048) {
+	addCandidate := func(raw string) {
+		raw = strings.Trim(strings.TrimSpace(raw), "[]")
+		if raw == "" {
+			return
+		}
 		a, err := netip.ParseAddr(raw)
 		if err != nil {
-			continue
+			return
 		}
 		a = a.Unmap()
 		if !IsPublicIP(a.String()) {
-			continue
+			return
 		}
-		// 跳过网络号占位符（如 .0 结尾多为路由段而非单机解锁服务器）
 		if a.Is4() {
+			// 跳过网络号/广播占位符（如 .0 / .255 结尾多为路由段而非单机解锁服务器）
 			b := a.As4()
 			if b[3] == 0 || b[3] == 255 {
-				continue
+				return
+			}
+		} else if a.Is6() {
+			// 跳过纯前缀网络号（末尾 64 位全 0 多为路由前缀而非单机地址）
+			b := a.As16()
+			allZeroHost := true
+			for i := 8; i < 16; i++ {
+				if b[i] != 0 {
+					allZeroHost = false
+					break
+				}
+			}
+			if allZeroHost {
+				return
 			}
 		}
 		seen[a] = struct{}{}
+	}
+	for _, raw := range ipv4ExtractRe.FindAllString(text, 2048) {
+		addCandidate(raw)
+	}
+	for _, raw := range ipv6ExtractRe.FindAllString(text, 2048) {
+		if strings.Count(raw, ":") >= 2 {
+			addCandidate(raw)
+		}
 	}
 	out := make([]netip.Addr, 0, len(seen))
 	for a := range seen {
 		out = append(out, a)
 	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Less(out[j]) })
 	return out
 }
 
-// localDnsUnlockIPs 自动扫描本机 /etc/resolv.conf 与 Glass Prism DNS 解锁配置中的所有解锁/分流服务器 IP，
+// localDnsUnlockIPs 自动扫描本机 /etc/resolv.conf、dnsmasq/smartdns 与 Glass Prism DNS 解锁配置中的所有解锁/分流服务器 IPv4/IPv6，
 // 确保现有及未来任意新增的 DNS 解锁服务器永不被节点机防火墙或动态黑洞误杀（30 秒缓存零开销）。
 func localDnsUnlockIPs() []netip.Addr {
 	if runtime.GOOS != "linux" {
@@ -163,12 +204,17 @@ func localDnsUnlockIPs() []netip.Addr {
 	}
 	paths := []string{
 		"/etc/resolv.conf",
+		"/etc/dnsmasq.conf",
+		"/etc/smartdns/smartdns.conf",
 		"/etc/prismdns/dnsmasq-routes.conf",
 		"/etc/prismdns/client-egress-policy.json",
 		"/var/lib/prismdns/bootstrap.json",
 		"/var/lib/prism-enhancer/ip-configs.json",
 		"/var/lib/prism-enhancer/transports.json",
 		"/var/lib/prism-enhancer/failover-rules.json",
+	}
+	if matches, err := filepath.Glob("/etc/dnsmasq.d/*.conf"); err == nil {
+		paths = append(paths, matches...)
 	}
 	seen := make(map[netip.Addr]struct{})
 	for _, p := range paths {
@@ -188,9 +234,27 @@ func localDnsUnlockIPs() []netip.Addr {
 	for a := range seen {
 		out = append(out, a)
 	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Less(out[j]) })
 	localDnsIPCache = out
 	localDnsIPCacheAt = time.Now()
 	return append([]netip.Addr(nil), out...)
+}
+
+// LocalDnsUnlockIPStrings 返回本机自动发现的 DNS/Glass Prism 解锁机公网 IP 字符串列表（供心跳自动上报面板同步全网白名单）。
+func LocalDnsUnlockIPStrings() []string {
+	ips := localDnsUnlockIPs()
+	if len(ips) == 0 {
+		return nil
+	}
+	limit := len(ips)
+	if limit > 48 {
+		limit = 48
+	}
+	out := make([]string, 0, limit)
+	for i := 0; i < limit; i++ {
+		out = append(out, ips[i].String())
+	}
+	return out
 }
 
 func buildProtectedSet(protectedRaw []string) []netip.Addr {
@@ -399,21 +463,31 @@ func ApplyBlocklist(rawEntries []string, protectedRaw []string) {
 	ApplyBlocklistWithAction(rawEntries, protectedRaw, "drop")
 }
 
-// TriggerLocalBlockSync 当本机动态黑洞新增威胁 IP 时，异步合并进内核防火墙（零阻塞热生效）。
+// TriggerLocalBlockSync 当本机动态黑洞新增威胁 IP 时，异步合并进内核防火墙（零阻塞热生效，锁内读取最新快照防旧快照覆盖）。
 func TriggerLocalBlockSync() {
-	globalBlocker.mu.RLock()
-	raw := append([]string(nil), globalBlocker.lastRaw...)
-	prot := append([]string(nil), globalBlocker.lastProt...)
-	act := globalBlocker.lastAction
-	globalBlocker.mu.RUnlock()
-	if act == "" {
-		act = "drop"
-	}
-	go ApplyBlocklistWithAction(raw, prot, act)
+	go func() {
+		globalBlocker.applyMu.Lock()
+		defer globalBlocker.applyMu.Unlock()
+		globalBlocker.mu.RLock()
+		raw := append([]string(nil), globalBlocker.lastRaw...)
+		prot := append([]string(nil), globalBlocker.lastProt...)
+		act := globalBlocker.lastAction
+		globalBlocker.mu.RUnlock()
+		if act == "" {
+			act = "drop"
+		}
+		applyBlocklistWithActionLocked(raw, prot, act)
+	}()
 }
 
-// ApplyBlocklistWithAction 更新内存封禁表并按指定动作（drop / reject / tarpit）原子同步内核防火墙。
+// ApplyBlocklistWithAction 更新内存封禁表并按指定动作（drop / reject / tarpit）原子同步内核防火墙（含受保护节点机/解锁机硬放行集合）。
 func ApplyBlocklistWithAction(rawEntries []string, protectedRaw []string, action string) {
+	globalBlocker.applyMu.Lock()
+	defer globalBlocker.applyMu.Unlock()
+	applyBlocklistWithActionLocked(rawEntries, protectedRaw, action)
+}
+
+func applyBlocklistWithActionLocked(rawEntries []string, protectedRaw []string, action string) {
 	act := normalizeBlockAction(action)
 	mergedProtected := append([]string(nil), protectedRaw...)
 	for _, a := range localDnsUnlockIPs() {
@@ -421,10 +495,31 @@ func ApplyBlocklistWithAction(rawEntries []string, protectedRaw []string, action
 	}
 	SetLocalGuardProtected(mergedProtected)
 
+	protList := buildProtectedSet(mergedProtected)
+	protMap := make(map[netip.Addr]struct{}, len(protList))
+	var allowV4, allowV6 []string
+	for _, pa := range protList {
+		pa = pa.Unmap()
+		if !pa.IsValid() {
+			continue
+		}
+		protMap[pa] = struct{}{}
+		if !IsPublicIP(pa.String()) {
+			continue
+		}
+		if pa.Is4() {
+			allowV4 = append(allowV4, pa.String())
+		} else if pa.Is6() {
+			allowV6 = append(allowV6, pa.String())
+		}
+	}
+	sort.Strings(allowV4)
+	sort.Strings(allowV6)
+
 	merged := make([]string, 0, len(rawEntries)+64)
 	merged = append(merged, rawEntries...)
 	merged = append(merged, ActiveLocalDrops()...)
-	addrs, prefixes, v4Elems, v6Elems := SanitizeBlocklist(merged, protectedRaw)
+	addrs, prefixes, v4Elems, v6Elems := SanitizeBlocklist(merged, mergedProtected)
 
 	h := sha256.New()
 	h.Write([]byte(act))
@@ -438,10 +533,21 @@ func ApplyBlocklistWithAction(rawEntries []string, protectedRaw []string, action
 		h.Write([]byte(s))
 		h.Write([]byte{';'})
 	}
+	h.Write([]byte{'|'})
+	for _, s := range allowV4 {
+		h.Write([]byte(s))
+		h.Write([]byte{';'})
+	}
+	h.Write([]byte{'|'})
+	for _, s := range allowV6 {
+		h.Write([]byte(s))
+		h.Write([]byte{';'})
+	}
 	digest := hex.EncodeToString(h.Sum(nil))
 
 	globalBlocker.mu.Lock()
 	globalBlocker.addrs = addrs
+	globalBlocker.protected = protMap
 	globalBlocker.prefixes = prefixes
 	globalBlocker.lastRaw = append([]string(nil), rawEntries...)
 	globalBlocker.lastProt = append([]string(nil), protectedRaw...)
@@ -470,7 +576,7 @@ func ApplyBlocklistWithAction(rawEntries []string, protectedRaw []string, action
 	if !isLatest {
 		return
 	}
-	backend, err := syncLinuxKernelFirewall(v4Elems, v6Elems, act, actionChanged)
+	backend, err := syncLinuxKernelFirewall(v4Elems, v6Elems, allowV4, allowV6, act, actionChanged)
 	if err != nil {
 		log.WithField("err", err).Debug("NodeGuard 内核防火墙同步降级为内存模式")
 		return
@@ -479,17 +585,17 @@ func ApplyBlocklistWithAction(rawEntries []string, protectedRaw []string, action
 	globalBlocker.fwConfigured = true
 	globalBlocker.fwBackend = backend
 	globalBlocker.mu.Unlock()
-	log.Infof("NodeGuard 节点机联防黑名单已同步（引擎 %s / 动作 %s）：IPv4 %d 条，IPv6 %d 条", backend, act, len(v4Elems), len(v6Elems))
+	log.Infof("NodeGuard 节点机联防黑名单已同步（引擎 %s / 动作 %s）：IPv4 %d 条，IPv6 %d 条，保护放行 %d/%d 条", backend, act, len(v4Elems), len(v6Elems), len(allowV4), len(allowV6))
 }
 
-func syncLinuxKernelFirewall(v4Elems, v6Elems []string, action string, actionChanged bool) (string, error) {
+func syncLinuxKernelFirewall(v4Elems, v6Elems, allowV4, allowV6 []string, action string, actionChanged bool) (string, error) {
 	var nftErr error
-	if err := syncLinuxNftFirewall(v4Elems, v6Elems, action, actionChanged); err == nil {
+	if err := syncLinuxNftFirewall(v4Elems, v6Elems, allowV4, allowV6, action, actionChanged); err == nil {
 		return "nft", nil
 	} else {
 		nftErr = err
 	}
-	if err := syncLinuxIpsetFirewall(v4Elems, v6Elems, action, actionChanged); err == nil {
+	if err := syncLinuxIpsetFirewall(v4Elems, v6Elems, allowV4, allowV6, action, actionChanged); err == nil {
 		return "ipset", nil
 	} else {
 		return "", fmt.Errorf("nft(%v); ipset(%v)", nftErr, err)
@@ -534,8 +640,8 @@ func GetFirewallStatus() FirewallStatus {
 	return st
 }
 
-// BuildNftFlushAndFillScript 构造单事务原子刷新四个 nftables 集合的脚本（保留链和 counter 计数不清零）。
-func BuildNftFlushAndFillScript(v4Elems, v6Elems []string) string {
+// BuildNftFlushAndFillScript 构造单事务原子刷新 nftables 保护放行集合与封禁集合的脚本（保留链和 counter 计数不清零）。
+func BuildNftFlushAndFillScript(v4Elems, v6Elems, allowV4, allowV6 []string) string {
 	v4IPs, v4Nets := SplitDisjointElements(v4Elems)
 	v6IPs, v6Nets := SplitDisjointElements(v6Elems)
 
@@ -551,6 +657,8 @@ func BuildNftFlushAndFillScript(v4Elems, v6Elems []string) string {
 			fmt.Fprintf(&sb, "add element inet %s %s { %s }\n", nftTableName, setName, strings.Join(items[i:end], ", "))
 		}
 	}
+	writeSet(nftSetAllowV4, allowV4)
+	writeSet(nftSetAllowV6, allowV6)
 	writeSet(nftSetV4IP, v4IPs)
 	writeSet(nftSetV4Net, v4Nets)
 	writeSet(nftSetV6IP, v6IPs)
@@ -581,13 +689,18 @@ func ensureNftTableAndChain(nftBin string, action string, forceRebuild bool) err
 	}
 	if err == nil {
 		text := string(out)
+		hasCtEstablished := strings.Contains(text, "ct state") && strings.Contains(text, "established") && strings.Contains(text, "related")
 		if !forceRebuild &&
+			strings.Contains(text, nftSetAllowV4) &&
+			strings.Contains(text, nftSetAllowV6) &&
+			strings.Contains(text, "@"+nftSetAllowV4) &&
+			strings.Contains(text, "@"+nftSetAllowV6) &&
 			strings.Contains(text, nftSetV4IP) &&
 			strings.Contains(text, nftSetV4Net) &&
 			strings.Contains(text, nftSetV6IP) &&
 			strings.Contains(text, nftSetV6Net) &&
 			strings.Contains(text, "chain "+nftChainName) &&
-			strings.Contains(text, "ct state established,related") &&
+			hasCtEstablished &&
 			strings.Contains(text, "@"+nftSetV4IP) &&
 			strings.Contains(text, "counter "+wantVerdict) &&
 			strings.Contains(text, BlockLogPrefix) {
@@ -616,6 +729,8 @@ func ensureNftTableAndChain(nftBin string, action string, forceRebuild bool) err
 
 		return fmt.Sprintf(`add table inet %s
 add set inet %s %s { type ipv4_addr; }
+add set inet %s %s { type ipv6_addr; }
+add set inet %s %s { type ipv4_addr; }
 add set inet %s %s { type ipv4_addr; flags interval; }
 add set inet %s %s { type ipv6_addr; }
 add set inet %s %s { type ipv6_addr; flags interval; }
@@ -623,8 +738,12 @@ add chain inet %s %s { type filter hook input priority -10; policy accept; }
 add rule inet %s %s ct state established,related return
 add rule inet %s %s iifname "lo" return
 add rule inet %s %s tcp dport 22 return
+add rule inet %s %s ip saddr @%s return
+add rule inet %s %s ip6 saddr @%s return
 %s`,
 			nftTableName,
+			nftTableName, nftSetAllowV4,
+			nftTableName, nftSetAllowV6,
 			nftTableName, nftSetV4IP,
 			nftTableName, nftSetV4Net,
 			nftTableName, nftSetV6IP,
@@ -633,6 +752,8 @@ add rule inet %s %s tcp dport 22 return
 			nftTableName, nftChainName,
 			nftTableName, nftChainName,
 			nftTableName, nftChainName,
+			nftTableName, nftChainName, nftSetAllowV4,
+			nftTableName, nftChainName, nftSetAllowV6,
 			ruleLines.String(),
 		)
 	}
@@ -647,7 +768,7 @@ add rule inet %s %s tcp dport 22 return
 	return nil
 }
 
-func syncLinuxNftFirewall(v4Elems, v6Elems []string, action string, forceRebuild bool) error {
+func syncLinuxNftFirewall(v4Elems, v6Elems, allowV4, allowV6 []string, action string, forceRebuild bool) error {
 	nftBin, err := exec.LookPath("nft")
 	if err != nil || nftBin == "" {
 		return fmt.Errorf("nft not found")
@@ -655,7 +776,7 @@ func syncLinuxNftFirewall(v4Elems, v6Elems []string, action string, forceRebuild
 	if err := ensureNftTableAndChain(nftBin, action, forceRebuild); err != nil {
 		return err
 	}
-	script := BuildNftFlushAndFillScript(v4Elems, v6Elems)
+	script := BuildNftFlushAndFillScript(v4Elems, v6Elems, allowV4, allowV6)
 	if err := runNftScript(nftBin, script); err != nil {
 		return fmt.Errorf("nft update sets: %w", err)
 	}
@@ -731,9 +852,14 @@ func readIptChainDrops(binName string) (uint64, uint64) {
 
 // FlushBlocklist 退出或停用时清空内核防火墙规则，确保节点机不残留拦截规则。
 func FlushBlocklist() {
+	globalBlocker.applyMu.Lock()
+	defer globalBlocker.applyMu.Unlock()
 	globalBlocker.mu.Lock()
 	globalBlocker.addrs = make(map[netip.Addr]struct{})
+	globalBlocker.protected = make(map[netip.Addr]struct{})
 	globalBlocker.prefixes = nil
+	globalBlocker.lastRaw = nil
+	globalBlocker.lastProt = nil
 	wasConfigured := globalBlocker.fwConfigured
 	backend := globalBlocker.fwBackend
 	globalBlocker.lastHash = ""
@@ -756,7 +882,7 @@ func FlushBlocklist() {
 	}
 }
 
-func syncLinuxIpsetFirewall(v4Elems, v6Elems []string, action string, forceRebuild bool) error {
+func syncLinuxIpsetFirewall(v4Elems, v6Elems, allowV4, allowV6 []string, action string, forceRebuild bool) error {
 	ipsetBin, err := exec.LookPath("ipset")
 	if err != nil || ipsetBin == "" {
 		return fmt.Errorf("ipset not found")
@@ -766,16 +892,20 @@ func syncLinuxIpsetFirewall(v4Elems, v6Elems []string, action string, forceRebui
 		return fmt.Errorf("iptables not found")
 	}
 
+	if err := atomicUpdateIpset(ipsetBin, ipsetAllowV4Name, "inet", allowV4); err != nil {
+		return err
+	}
 	if err := atomicUpdateIpset(ipsetBin, ipsetV4Name, "inet", v4Elems); err != nil {
 		return err
 	}
-	if err := ensureIptChain(iptBin, ipsetV4Name, action, forceRebuild); err != nil {
+	if err := ensureIptChain(iptBin, ipsetV4Name, ipsetAllowV4Name, action, forceRebuild); err != nil {
 		return err
 	}
 
 	if ip6tBin, err := exec.LookPath("ip6tables"); err == nil && ip6tBin != "" {
+		_ = atomicUpdateIpset(ipsetBin, ipsetAllowV6Name, "inet6", allowV6)
 		if err := atomicUpdateIpset(ipsetBin, ipsetV6Name, "inet6", v6Elems); err == nil {
-			_ = ensureIptChain(ip6tBin, ipsetV6Name, action, forceRebuild)
+			_ = ensureIptChain(ip6tBin, ipsetV6Name, ipsetAllowV6Name, action, forceRebuild)
 		}
 	}
 	return nil
@@ -803,10 +933,13 @@ func atomicUpdateIpset(ipsetBin, setName, family string, elems []string) error {
 	return nil
 }
 
-func ensureIptChain(iptBin, setName, action string, forceRebuild bool) error {
+func ensureIptChain(iptBin, setName, allowSetName, action string, forceRebuild bool) error {
 	_ = exec.Command(iptBin, "-N", iptChain).Run()
 	if forceRebuild {
 		_ = exec.Command(iptBin, "-F", iptChain).Run()
+	}
+	if allowSetName != "" && exec.Command(iptBin, "-C", iptChain, "-m", "set", "--match-set", allowSetName, "src", "-j", "RETURN").Run() != nil {
+		_ = exec.Command(iptBin, "-I", iptChain, "1", "-m", "set", "--match-set", allowSetName, "src", "-j", "RETURN").Run()
 	}
 	if exec.Command(iptBin, "-C", iptChain, "-p", "tcp", "--dport", "22", "-j", "RETURN").Run() != nil {
 		_ = exec.Command(iptBin, "-I", iptChain, "1", "-p", "tcp", "--dport", "22", "-j", "RETURN").Run()

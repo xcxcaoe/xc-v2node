@@ -10,28 +10,63 @@ cur_dir=$(pwd)
 # check root
 [[ $EUID -ne 0 ]] && echo -e "${red}错误：${plain} 必须使用root用户运行此脚本！\n" && exit 1
 
-# check os
-if [[ -f /etc/redhat-release ]]; then
-    release="centos"
-elif cat /etc/issue | grep -Eqi "alpine"; then
-    release="alpine"
-elif cat /etc/issue | grep -Eqi "debian"; then
-    release="debian"
-elif cat /etc/issue | grep -Eqi "ubuntu"; then
-    release="ubuntu"
-elif cat /etc/issue | grep -Eqi "centos|red hat|redhat|rocky|alma|oracle linux"; then
-    release="centos"
-elif cat /proc/version | grep -Eqi "debian"; then
-    release="debian"
-elif cat /proc/version | grep -Eqi "ubuntu"; then
-    release="ubuntu"
-elif cat /proc/version | grep -Eqi "centos|red hat|redhat|rocky|alma|oracle linux"; then
-    release="centos"
-elif cat /proc/version | grep -Eqi "arch"; then
-    release="arch"
-else
-    echo -e "${red}未检测到系统版本，请联系脚本作者！${plain}\n" && exit 1
+# check os (优先标准 /etc/os-release，再回退 /etc/issue 与 /proc/version，兼容全发行版)
+release=""
+if [[ -f /etc/os-release ]]; then
+    . /etc/os-release 2>/dev/null || true
+    _os_id="$(echo "${ID:-} ${ID_LIKE:-}" | tr '[:upper:]' '[:lower:]')"
+    if [[ "$_os_id" == *alpine* ]]; then
+        release="alpine"
+    elif [[ "$_os_id" == *ubuntu* ]]; then
+        release="ubuntu"
+    elif [[ "$_os_id" == *debian* ]]; then
+        release="debian"
+    elif [[ "$_os_id" == *centos* || "$_os_id" == *rhel* || "$_os_id" == *rocky* || "$_os_id" == *almalinux* || "$_os_id" == *fedora* || "$_os_id" == *ol* || "$_os_id" == *amzn* ]]; then
+        release="centos"
+    elif [[ "$_os_id" == *arch* || "$_os_id" == *manjaro* ]]; then
+        release="arch"
+    fi
 fi
+if [[ -z "$release" ]]; then
+    if [[ -f /etc/redhat-release ]]; then
+        release="centos"
+    elif [[ -f /etc/alpine-release ]] || grep -Eqi "alpine" /etc/issue 2>/dev/null; then
+        release="alpine"
+    elif grep -Eqi "ubuntu" /etc/issue /proc/version 2>/dev/null; then
+        release="ubuntu"
+    elif grep -Eqi "debian" /etc/issue /proc/version 2>/dev/null; then
+        release="debian"
+    elif grep -Eqi "centos|red hat|redhat|rocky|alma|oracle linux" /etc/issue /proc/version 2>/dev/null; then
+        release="centos"
+    elif grep -Eqi "arch" /etc/issue /proc/version 2>/dev/null; then
+        release="arch"
+    else
+        echo -e "${red}未检测到系统版本，请联系脚本作者！${plain}\n" && exit 1
+    fi
+fi
+
+# 统一兼容下载辅助函数（自动识别 curl 或 wget）
+dl_to_file() {
+    local url="$1"
+    local out="$2"
+    if command -v curl >/dev/null 2>&1; then
+        curl -fSL --retry 2 --connect-timeout 15 "$url" -o "$out" && return 0
+    fi
+    if command -v wget >/dev/null 2>&1; then
+        wget -qO "$out" --timeout=15 "$url" && return 0
+    fi
+    return 1
+}
+dl_to_stdout() {
+    local url="$1"
+    if command -v curl >/dev/null 2>&1; then
+        curl -fsSL --connect-timeout 15 "$url" 2>/dev/null && return 0
+    fi
+    if command -v wget >/dev/null 2>&1; then
+        wget -qO- --timeout=15 "$url" 2>/dev/null && return 0
+    fi
+    return 1
+}
 
 ########################
 # 参数解析
@@ -94,28 +129,31 @@ if [ "$(getconf WORD_BIT)" != '32' ] && [ "$(getconf LONG_BIT)" != '64' ] ; then
     exit 2
 fi
 
-# os version
+# os version (仅提取纯数字主版本号，防止滚动发行版或精简镜像解析报错)
+os_version=""
 if [[ -f /etc/os-release ]]; then
-    os_version=$(awk -F'[= ."]' '/VERSION_ID/{print $3}' /etc/os-release)
+    os_version=$(grep -E '^VERSION_ID=' /etc/os-release 2>/dev/null | head -n 1 | cut -d= -f2 | tr -d '"' | grep -oE '^[0-9]+' || true)
 fi
 if [[ -z "$os_version" && -f /etc/lsb-release ]]; then
-    os_version=$(awk -F'[= ."]+' '/DISTRIB_RELEASE/{print $2}' /etc/lsb-release)
+    os_version=$(grep -E '^DISTRIB_RELEASE=' /etc/lsb-release 2>/dev/null | head -n 1 | cut -d= -f2 | tr -d '"' | grep -oE '^[0-9]+' || true)
 fi
 
-if [[ x"${release}" == x"centos" ]]; then
-    if [[ ${os_version} -le 6 ]]; then
-        echo -e "${red}请使用 CentOS 7 或更高版本的系统！${plain}\n" && exit 1
-    fi
-    if [[ ${os_version} -eq 7 ]]; then
-        echo -e "${red}注意： CentOS 7 无法使用hysteria1/2协议！${plain}\n"
-    fi
-elif [[ x"${release}" == x"ubuntu" ]]; then
-    if [[ ${os_version} -lt 16 ]]; then
-        echo -e "${red}请使用 Ubuntu 16 或更高版本的系统！${plain}\n" && exit 1
-    fi
-elif [[ x"${release}" == x"debian" ]]; then
-    if [[ ${os_version} -lt 8 ]]; then
-        echo -e "${red}请使用 Debian 8 或更高版本的系统！${plain}\n" && exit 1
+if [[ -n "$os_version" && "$os_version" =~ ^[0-9]+$ ]]; then
+    if [[ x"${release}" == x"centos" ]]; then
+        if [[ ${os_version} -le 6 ]]; then
+            echo -e "${red}请使用 CentOS 7 或更高版本的系统！${plain}\n" && exit 1
+        fi
+        if [[ ${os_version} -eq 7 ]]; then
+            echo -e "${red}注意： CentOS 7 无法使用hysteria1/2协议！${plain}\n"
+        fi
+    elif [[ x"${release}" == x"ubuntu" ]]; then
+        if [[ ${os_version} -lt 16 ]]; then
+            echo -e "${red}请使用 Ubuntu 16 或更高版本的系统！${plain}\n" && exit 1
+        fi
+    elif [[ x"${release}" == x"debian" ]]; then
+        if [[ ${os_version} -lt 8 ]]; then
+            echo -e "${red}请使用 Debian 8 或更高版本的系统！${plain}\n" && exit 1
+        fi
     fi
 fi
 
@@ -277,31 +315,34 @@ install_v2node() {
     cd /usr/local/v2node/
 
     if  [[ -z "$version_param" ]] ; then
-        last_version=$(curl -Ls "https://api.github.com/repos/xcxcaoe/xc-v2node/releases" | grep '"tag_name":' | grep '\-gvboard' | sed -E 's/.*"([^"]+)".*/\1/' | sort -V | tail -n 1)
-        if [[ ! -n "$last_version" ]]; then
-            last_version="v0.4.9-gvboard.5-xc2"
+        last_version=$(dl_to_stdout "https://api.github.com/repos/xcxcaoe/xc-v2node/releases" | grep '"tag_name":' | grep '\-gvboard' | sed -E 's/.*"([^"]+)".*/\1/' | sort -V | tail -n 1 || true)
+        if [[ -z "$last_version" ]] && command -v curl >/dev/null 2>&1; then
+            last_version=$(curl -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/xcxcaoe/xc-v2node/releases/latest" 2>/dev/null | awk -F/ '{print $NF}' | grep '\-gvboard' || true)
+        fi
+        if [[ -z "$last_version" ]]; then
+            last_version="v0.4.9-gvboard.5-xc16"
         fi
         echo -e "${green}检测到最新 xc-v2node 版本：${last_version}，开始安装...${plain}"
         url="https://github.com/xcxcaoe/xc-v2node/releases/download/${last_version}/v2node-linux-${arch}.zip"
-        if ! curl -fSL "$url" -o /usr/local/v2node/v2node-linux.zip; then
+        if ! dl_to_file "$url" /usr/local/v2node/v2node-linux.zip; then
             echo -e "${red}下载 v2node 失败，请确保你的服务器能够访问 GitHub${plain}"
             exit 1
         fi
     else
         last_version="v${version_param#v}"
         url="https://github.com/xcxcaoe/xc-v2node/releases/download/${last_version}/v2node-linux-${arch}.zip"
-        if ! curl -fSL "$url" -o /usr/local/v2node/v2node-linux.zip; then
+        if ! dl_to_file "$url" /usr/local/v2node/v2node-linux.zip; then
             echo -e "${red}下载 v2node $1 失败，请确保此版本存在${plain}"
             exit 1
         fi
     fi
 
-    unzip v2node-linux.zip
+    unzip -oq v2node-linux.zip
     rm v2node-linux.zip -f
     chmod +x v2node
     mkdir /etc/v2node/ -p
-    cp geoip.dat /etc/v2node/
-    cp geosite.dat /etc/v2node/
+    [[ -f geoip.dat ]] && cp -f geoip.dat /etc/v2node/
+    [[ -f geosite.dat ]] && cp -f geosite.dat /etc/v2node/
     if [[ x"${release}" == x"alpine" ]]; then
         rm /etc/init.d/v2node -f
         cat <<EOF > /etc/init.d/v2node
@@ -339,11 +380,13 @@ Type=simple
 LimitAS=infinity
 LimitRSS=infinity
 LimitCORE=infinity
-LimitNOFILE=999999
+LimitNOFILE=1048576
+TasksMax=8192
+OOMScoreAdjust=-500
 WorkingDirectory=/usr/local/v2node/
 ExecStart=/usr/local/v2node/v2node server
 Restart=always
-RestartSec=10
+RestartSec=3
 
 [Install]
 WantedBy=multi-user.target
@@ -410,7 +453,7 @@ EOF
     fi
 
 
-    curl -o /usr/bin/v2node -Ls https://raw.githubusercontent.com/xcxcaoe/xc-v2node/gvboard/script/v2node.sh
+    dl_to_stdout https://raw.githubusercontent.com/xcxcaoe/xc-v2node/gvboard/script/v2node.sh | sed '1s/^\xef\xbb\xbf//;s/\r$//' > /usr/bin/v2node
     chmod +x /usr/bin/v2node
 
     cd $cur_dir

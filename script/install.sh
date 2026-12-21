@@ -387,6 +387,8 @@ WorkingDirectory=/usr/local/v2node/
 ExecStart=/usr/local/v2node/v2node server
 Restart=always
 RestartSec=3
+TimeoutStopSec=12
+KillMode=control-group
 
 [Install]
 WantedBy=multi-user.target

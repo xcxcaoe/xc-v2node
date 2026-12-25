@@ -9,6 +9,7 @@ import (
 
 const (
 	localDropTTL            = 30 * time.Minute
+	localPoisonedDropTTL    = 15 * time.Minute
 	localNodeGuardDropTTL   = 10 * time.Minute
 	localAuthGraceTTL       = 15 * time.Minute
 	localFailWindow         = 30 * time.Second
@@ -128,7 +129,9 @@ func RecordLocalThreat(raw string, source string) bool {
 	now := time.Now()
 
 	dropDur := localDropTTL
-	if source != "honeypot" {
+	if source == "poisoned_uuid" {
+		dropDur = localPoisonedDropTTL
+	} else if source != "honeypot" {
 		dropDur = localNodeGuardDropTTL
 	}
 
@@ -152,7 +155,7 @@ func RecordLocalThreat(raw string, source string) bool {
 	}
 
 	shouldDrop := false
-	if source == "honeypot" {
+	if source == "honeypot" || source == "poisoned_uuid" {
 		shouldDrop = true
 	} else {
 		if len(globalLocalGuard.fails) >= maxLocalTrackedFailIPs {

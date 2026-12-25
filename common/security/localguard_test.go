@@ -4,6 +4,8 @@ import (
 	"net/netip"
 	"strings"
 	"testing"
+
+	xlog "github.com/xtls/xray-core/common/log"
 )
 
 func TestLocalGuardHoneypotImmediateDropAndExemptions(t *testing.T) {
@@ -165,4 +167,57 @@ func TestProtectedAssetAlwaysWinsOverBlocklist(t *testing.T) {
 	if !strings.Contains(script, "add element inet xc_nodeguard allow_v6_ip { 2606:4700:4700::1111 }") {
 		t.Fatalf("missing allow_v6_ip in nft script: %s", script)
 	}
+}
+
+func TestPoisonedUUIDTriggersLocalBlackholeAndProbeReport(t *testing.T) {
+	ResetLocalGuard()
+	defer ResetLocalGuard()
+	SetPoisonedUUIDs(nil)
+	defer SetPoisonedUUIDs(nil)
+	_ = DrainNodeGuardHits()
+
+	poisonUUID := "11111111-2222-3333-4444-555555555555"
+	normalUUID := "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+	SetPoisonedUUIDs([]string{strings.ToUpper(poisonUUID)})
+	if !IsPoisonedUUID(poisonUUID) || IsPoisonedUUID(normalUUID) {
+		t.Fatalf("SetPoisonedUUIDs case-insensitive lookup mismatch")
+	}
+
+	tee := NewNodeGuardTee(nil)
+	// 1. 投毒内鬼 UUID 经拨号池 IP 试探 -> 单次立即标记 poisoned_uuid_probe 并进本机动态黑洞
+	tee.Handle(&xlog.AccessMessage{
+		From:   "tcp:182.138.158.90:54321",
+		Status: xlog.AccessRejected,
+		Reason: "proxy/vless: invalid request user " + poisonUUID,
+	})
+	if !IsLocallyDropped(netip.MustParseAddr("182.138.158.90")) {
+		t.Fatalf("dial proxy IP using poisoned UUID must be locally dropped immediately")
+	}
+	hits := DrainNodeGuardHits()
+	if len(hits) != 1 || hits[0].Reason != "poisoned_uuid_probe" || hits[0].UUID != poisonUUID {
+		t.Fatalf("expected poisoned_uuid_probe hit, got %+v", hits)
+	}
+
+	// 2. 普通到期用户的未知 UUID -> 绝不拉入本机动态黑洞，只审计上报
+	tee.Handle(&xlog.AccessMessage{
+		From:   "tcp:101.68.7.185:54322",
+		Status: xlog.AccessRejected,
+		Reason: "proxy/vless: invalid request user " + normalUUID,
+	})
+	if IsLocallyDropped(netip.MustParseAddr("101.68.7.185")) {
+		t.Fatalf("non-poisoned expired user UUID must NOT trigger local blackhole")
+	}
+	_ = DrainNodeGuardHits()
+
+	// 3. 已授权正常用户 IP 即使同 NAT 下触发投毒 UUID -> 仍尊重已授权豁免不误杀
+	MarkAuthorizedIP("120.244.10.20")
+	tee.Handle(&xlog.AccessMessage{
+		From:   "tcp:120.244.10.20:54323",
+		Status: xlog.AccessRejected,
+		Reason: "proxy/vless: invalid request user " + poisonUUID,
+	})
+	if IsLocallyDropped(netip.MustParseAddr("120.244.10.20")) {
+		t.Fatalf("authorized normal user IP must remain exempted even under NAT")
+	}
+	_ = DrainNodeGuardHits()
 }

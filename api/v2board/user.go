@@ -89,6 +89,11 @@ func (c *Client) GetUserList(ctx context.Context) ([]UserInfo, error) {
 		}
 	}
 	c.userEtag = r.Header().Get("ETag")
+	if userlist.Users == nil {
+		// 200 OK 且服务端返回空数组时，显式返回非 nil 空切片以区别于 304 Not Modified，
+		// 确保节点上最后 1 位被静默投毒/流量耗尽的用户也能立即被 DelUsers 踢除并断开存量长连接。
+		return []UserInfo{}, nil
+	}
 	return userlist.Users, nil
 }
 

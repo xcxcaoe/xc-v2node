@@ -523,6 +523,7 @@ func (r *machineRunner) applyHoneypot() {
 		merged.TCPPorts = append(merged.TCPPorts, h.TCPPorts...)
 		merged.ExcludeIPs = append(merged.ExcludeIPs, h.ExcludeIPs...)
 		merged.BlockIPs = append(merged.BlockIPs, h.BlockIPs...)
+		merged.PoisonedUUIDs = append(merged.PoisonedUUIDs, h.PoisonedUUIDs...)
 		if strings.TrimSpace(h.BlockAction) != "" {
 			merged.BlockAction = strings.TrimSpace(h.BlockAction)
 		}
@@ -533,16 +534,18 @@ func (r *machineRunner) applyHoneypot() {
 	r.hp.Apply(merged)
 	r.syncFirewallPorts()
 
-	// Sync NodeGuard cluster firewall blocklist (always protecting panel IPs & exclude_ips)
-	var blockIPs, protectedIPs []string
+	// Sync NodeGuard cluster firewall blocklist & poisoned UUIDs (always protecting panel IPs & exclude_ips)
+	var blockIPs, protectedIPs, poisonedUUIDs []string
 	blockAction := "drop"
 	if merged != nil {
 		blockIPs = merged.BlockIPs
+		poisonedUUIDs = merged.PoisonedUUIDs
 		protectedIPs = append(protectedIPs, merged.ExcludeIPs...)
 		if merged.BlockAction != "" {
 			blockAction = merged.BlockAction
 		}
 	}
+	security.SetPoisonedUUIDs(poisonedUUIDs)
 	for _, p := range r.panels {
 		if p == nil || p.client == nil || p.client.Cred == nil {
 			continue

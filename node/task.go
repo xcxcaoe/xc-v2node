@@ -111,8 +111,8 @@ func (c *Controller) nodeInfoMonitor(ctx context.Context) (err error) {
 	if newA != nil {
 		c.limiter.AliveList = newA
 	}
-	// node no changed, check users
-	if len(newU) == 0 {
+	// node no changed, check users (304 Not Modified returns nil; 200 OK with empty []UserInfo{} must still remove all stale users)
+	if newU == nil {
 		log.WithField("tag", c.tag).Debug("User list no change")
 		return nil
 	}

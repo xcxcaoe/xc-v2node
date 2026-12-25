@@ -26,14 +26,42 @@ type activeNodeMeta struct {
 }
 
 var (
-	uuidRegex  = regexp.MustCompile(`(?i)[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}`)
-	ngMu       sync.Mutex
-	ngBuf      []machine.NodeGuardHit
-	nodeMetaMu sync.RWMutex
-	nodeByTag  = make(map[string]activeNodeMeta)
+	uuidRegex       = regexp.MustCompile(`(?i)[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}`)
+	ngMu            sync.Mutex
+	ngBuf           []machine.NodeGuardHit
+	nodeMetaMu      sync.RWMutex
+	nodeByTag       = make(map[string]activeNodeMeta)
+	poisonedUUIDMu  sync.RWMutex
+	poisonedUUIDSet = make(map[string]struct{})
 )
 
 const maxNodeGuardBuf = 500
+
+// SetPoisonedUUIDs 热更新面板下发的已静默投毒/隔离内鬼用户 UUID 集合，用于节点入口实时识别并毫秒拉黑拨号探测 IP。
+func SetPoisonedUUIDs(uuids []string) {
+	next := make(map[string]struct{}, len(uuids))
+	for _, raw := range uuids {
+		s := strings.ToLower(strings.TrimSpace(raw))
+		if s != "" {
+			next[s] = struct{}{}
+		}
+	}
+	poisonedUUIDMu.Lock()
+	poisonedUUIDSet = next
+	poisonedUUIDMu.Unlock()
+}
+
+// IsPoisonedUUID 零争用判断给定 UUID 是否属于面板已标记的静默投毒/高危内鬼账号。
+func IsPoisonedUUID(raw string) bool {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if s == "" {
+		return false
+	}
+	poisonedUUIDMu.RLock()
+	_, ok := poisonedUUIDSet[s]
+	poisonedUUIDMu.RUnlock()
+	return ok
+}
 
 // RegisterActiveNode 注册当前运行的业务节点元数据，用于精确定位被探测的目标节点与监听端口。
 func RegisterActiveNode(tag string, nodeID int, protocol string, listenPort int) {
@@ -173,8 +201,13 @@ func (t *NodeGuardTee) Handle(msg xlog.Message) {
 	if resolvedPort == 0 {
 		resolvedPort = dstPort
 	}
-	// 防误伤：仅对无 UUID 的陌生协议乱扫（非到期/旧订阅用户重连）计入本机动态黑洞阈值；带 UUID 的异常仅上报面板审计
-	if uuid == "" && (reasonCode == "trojan_bad_proto" || reasonCode == "access_rejected" || reasonCode == "auth_rejected" || reasonCode == "hy2_bad_req" || reasonCode == "ss_bad_auth" || reasonCode == "tuic_bad_auth") {
+	if uuid != "" && IsPoisonedUUID(uuid) {
+		// 已静默投毒内鬼持旧真实节点配置（常经住宅拨号池 IP）继续试探节点机：
+		// 立即标记 poisoned_uuid_probe 回传面板待审关联证据，并将该来源 IP 毫秒级记入本机动态黑洞（严格保护白名单/解锁机/正常在线用户）。
+		reasonCode = "poisoned_uuid_probe"
+		RecordLocalThreat(ipStr, "poisoned_uuid")
+	} else if uuid == "" && (reasonCode == "trojan_bad_proto" || reasonCode == "access_rejected" || reasonCode == "auth_rejected" || reasonCode == "hy2_bad_req" || reasonCode == "ss_bad_auth" || reasonCode == "tuic_bad_auth") {
+		// 防误伤：仅对无 UUID 的陌生协议乱扫（非到期/旧订阅用户重连）计入本机动态黑洞阈值；普通未知 UUID 仅上报面板审计
 		RecordLocalThreat(ipStr, "nodeguard")
 	}
 	RecordNodeGuardHitDetailed(ipStr, uuid, resolvedPort, nodeID, resolvedProto, reasonCode)

@@ -1,9 +1,11 @@
 package dispatcher
 
 import (
+	"io"
 	"sync/atomic"
 	"time"
 
+	"github.com/wyx2685/v2node/limiter"
 	"github.com/xtls/xray-core/common/buf"
 )
 
@@ -12,6 +14,8 @@ var _ buf.TimeoutReader = (*CounterReader)(nil)
 type CounterReader struct {
 	Reader  buf.TimeoutReader
 	Counter *atomic.Int64
+	Limit   *limiter.Limiter
+	User    *limiter.UserLimitInfo
 }
 
 func (c *CounterReader) ReadMultiBufferTimeout(time.Duration) (buf.MultiBuffer, error) {
@@ -19,8 +23,12 @@ func (c *CounterReader) ReadMultiBufferTimeout(time.Duration) (buf.MultiBuffer, 
 	if err != nil {
 		return nil, err
 	}
-	if mb.Len() > 0 {
-		c.Counter.Add(int64(mb.Len()))
+	if n := int64(mb.Len()); n > 0 {
+		c.Counter.Add(n)
+		if c.Limit != nil && c.User != nil && c.Limit.RecordTraffic(c.User, n) {
+			buf.ReleaseMulti(mb)
+			return nil, io.EOF
+		}
 	}
 	return mb, nil
 }
@@ -30,8 +38,12 @@ func (c *CounterReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
 	if err != nil {
 		return nil, err
 	}
-	if mb.Len() > 0 {
-		c.Counter.Add(int64(mb.Len()))
+	if n := int64(mb.Len()); n > 0 {
+		c.Counter.Add(n)
+		if c.Limit != nil && c.User != nil && c.Limit.RecordTraffic(c.User, n) {
+			buf.ReleaseMulti(mb)
+			return nil, io.EOF
+		}
 	}
 	return mb, nil
 }

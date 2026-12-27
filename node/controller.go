@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 
 	log "github.com/sirupsen/logrus"
@@ -21,6 +22,8 @@ type Controller struct {
 	apiClient               *panel.Client
 	tag                     string
 	limiter                 *limiter.Limiter
+	userMu                  sync.Mutex
+	kickReportMu            sync.Mutex
 	userList                []panel.UserInfo
 	aliveMap                map[int]int
 	conf                    *conf.NodeConfig
@@ -74,6 +77,7 @@ func (c *Controller) Start(x *core.V2Core) error {
 	// add limiter
 	l := limiter.AddLimiter(c.info.Type, c.tag, c.userList, c.aliveMap)
 	c.limiter = l
+	l.SetQuotaHandler(c.handleLocalQuotaExceeded)
 	if node.Security == panel.Tls {
 		err = c.requestCert()
 		if err != nil {

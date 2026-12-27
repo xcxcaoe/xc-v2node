@@ -22,6 +22,10 @@ type UserInfo struct {
 	Uuid        string `json:"uuid" msgpack:"uuid"`
 	SpeedLimit  int    `json:"speed_limit" msgpack:"speed_limit"`
 	DeviceLimit int    `json:"device_limit" msgpack:"device_limit"`
+	// QuotaBytes 临近流量耗尽时面板按本节点倍率折算的本地原始字节上限（0 表示大余额不限本地熔断）
+	QuotaBytes int64 `json:"quota_bytes,omitempty" msgpack:"quota_bytes,omitempty"`
+	// ExpiredAt 临近到期时面板下发的 Unix 秒级到期时间戳（0 表示未临期或永不过期）
+	ExpiredAt int64 `json:"expired_at,omitempty" msgpack:"expired_at,omitempty"`
 }
 
 type UserListBody struct {
@@ -30,6 +34,14 @@ type UserListBody struct {
 
 type AliveMap struct {
 	Alive map[int]int `json:"alive"`
+}
+
+// PushTrafficResponse 面板 /UniProxy/push 响应体，兼容旧面板仅返回 {"data": true}，
+// 新面板在检测到某用户流量耗尽/到期/封禁/风控停权时会随响应立即回推 kick_users / kick_uuids。
+type PushTrafficResponse struct {
+	Data      bool     `json:"data"`
+	KickUsers []int    `json:"kick_users,omitempty"`
+	KickUuids []string `json:"kick_uuids,omitempty"`
 }
 
 // GetUserList will pull user from v2board
@@ -131,22 +143,26 @@ type UserTraffic struct {
 	Download int64
 }
 
-// ReportUserTraffic reports the user traffic
-func (c *Client) ReportUserTraffic(ctx context.Context, userTraffic []UserTraffic) error {
+// ReportUserTraffic reports the user traffic and returns optional immediate kick instructions from the panel.
+func (c *Client) ReportUserTraffic(ctx context.Context, userTraffic []UserTraffic) (*PushTrafficResponse, error) {
 	data := make(map[int][]int64, len(userTraffic))
 	for i := range userTraffic {
 		data[userTraffic[i].UID] = []int64{userTraffic[i].Upload, userTraffic[i].Download}
 	}
 	const path = "/api/v1/server/UniProxy/push"
-	_, err := c.client.R().
+	resp, err := c.client.R().
 		SetContext(ctx).
 		SetBody(data).
 		ForceContentType("application/json").
 		Post(path)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	return nil
+	out := &PushTrafficResponse{Data: true}
+	if resp != nil && len(resp.Body()) > 0 {
+		_ = json.Unmarshal(resp.Body(), out)
+	}
+	return out, nil
 }
 
 func (c *Client) ReportNodeOnlineUsers(ctx context.Context, data *map[int][]string) error {

@@ -111,12 +111,29 @@ func (c *Controller) nodeInfoMonitor(ctx context.Context) (err error) {
 	if newA != nil {
 		c.limiter.AliveList = newA
 	}
+	// 兜底清理已达本地到期时间戳的静默挂机用户（即便本周期面板返回 304 也能秒级剔除）
+	if c.limiter != nil {
+		if expiredUsers := c.limiter.CollectExpiredUsers(time.Now().Unix()); len(expiredUsers) > 0 {
+			ids := make([]int, 0, len(expiredUsers))
+			uuids := make([]string, 0, len(expiredUsers))
+			for _, eu := range expiredUsers {
+				ids = append(ids, eu.Id)
+				uuids = append(uuids, eu.Uuid)
+			}
+			c.applyPanelKick(ids, uuids, "local_expiry_sweep")
+		}
+	}
 	// node no changed, check users (304 Not Modified returns nil; 200 OK with empty []UserInfo{} must still remove all stale users)
 	if newU == nil {
 		log.WithField("tag", c.tag).Debug("User list no change")
 		return nil
 	}
-	deleted, added, modified := compareUserList(c.userList, newU)
+	c.userMu.Lock()
+	oldUsers := make([]panel.UserInfo, len(c.userList))
+	copy(oldUsers, c.userList)
+	c.userMu.Unlock()
+
+	deleted, added, modified := compareUserList(oldUsers, newU)
 	if len(deleted) > 0 {
 		// have deleted users
 		err = c.server.DelUsers(deleted, c.tag, c.info)
@@ -147,7 +164,9 @@ func (c *Controller) nodeInfoMonitor(ctx context.Context) (err error) {
 		// update Limiter
 		c.limiter.UpdateUser(c.tag, added, deleted, modified)
 	}
+	c.userMu.Lock()
 	c.userList = newU
+	c.userMu.Unlock()
 	log.WithField("tag", c.tag).Infof("%d user deleted, %d user added, %d user modified", len(deleted), len(added), len(modified))
 	return nil
 }

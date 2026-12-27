@@ -221,7 +221,74 @@ func (u *Updater) Install(ctx context.Context, version string) (string, error) {
 		_ = os.Remove(tmp)
 		return "", fmt.Errorf("替换程序失败: %w", err)
 	}
+	// 自升级时顺带加固本机 systemd 单元文件（仅针对标准部署路径，避免重启阻塞 90s 卡死）
+	if runtime.GOOS == "linux" && exe == "/usr/local/v2node/v2node" {
+		ensureSystemdHardening("/etc/systemd/system/v2node.service")
+	}
 	return exe, nil
+}
+
+// ensureSystemdHardening 为旧版未配置优雅停机超时的 v2node.service 补齐 TimeoutStopSec=12 与 KillMode=control-group。
+func ensureSystemdHardening(unitPath string) {
+	raw, err := os.ReadFile(unitPath)
+	if err != nil {
+		return
+	}
+	txt := string(raw)
+	hasStop := strings.Contains(txt, "TimeoutStopSec=")
+	hasKill := strings.Contains(txt, "KillMode=")
+	if hasStop && hasKill {
+		return
+	}
+	lines := strings.Split(txt, "\n")
+	out := make([]string, 0, len(lines)+2)
+	inserted := false
+	for _, l := range lines {
+		out = append(out, l)
+		if !inserted && strings.TrimSpace(l) == "RestartSec=3" {
+			if !hasStop {
+				out = append(out, "TimeoutStopSec=12")
+			}
+			if !hasKill {
+				out = append(out, "KillMode=control-group")
+			}
+			inserted = true
+		}
+	}
+	if !inserted {
+		var patched []string
+		for _, l := range out {
+			if !inserted && strings.TrimSpace(l) == "[Install]" {
+				if !hasStop {
+					patched = append(patched, "TimeoutStopSec=12")
+				}
+				if !hasKill {
+					patched = append(patched, "KillMode=control-group")
+				}
+				inserted = true
+			}
+			patched = append(patched, l)
+		}
+		out = patched
+	}
+	if !inserted {
+		return
+	}
+	next := strings.Join(out, "\n")
+	if !strings.HasSuffix(next, "\n") {
+		next += "\n"
+	}
+	tmp := unitPath + ".tmp"
+	if err := os.WriteFile(tmp, []byte(next), 0o644); err != nil {
+		return
+	}
+	if err := os.Rename(tmp, unitPath); err != nil {
+		_ = os.Remove(tmp)
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_ = exec.CommandContext(ctx, "systemctl", "daemon-reload").Run()
 }
 
 func unzip(data []byte, name string) ([]byte, error) {

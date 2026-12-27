@@ -54,3 +54,36 @@ func TestGetUserListDistinguishesEmptyFrom304(t *testing.T) {
 		t.Fatalf("expected non-nil empty slice on 200 empty users, got %#v", uEmpty)
 	}
 }
+
+func TestReportUserTrafficParsesKickUsersAndQuotaFields(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/v1/server/UniProxy/user":
+			w.Header().Set("ETag", `"q-etag"`)
+			_, _ = w.Write([]byte(`{"users":[{"id":42,"uuid":"u-42","quota_bytes":1048576,"expired_at":1800000000}]}`))
+		case "/api/v1/server/UniProxy/push":
+			_, _ = w.Write([]byte(`{"data":true,"kick_users":[42,99],"kick_uuids":["u-42"]}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	c := &Client{client: resty.New().SetBaseURL(srv.URL)}
+	users, err := c.GetUserList(context.Background())
+	if err != nil || len(users) != 1 {
+		t.Fatalf("unexpected GetUserList result: len=%d err=%v", len(users), err)
+	}
+	if users[0].QuotaBytes != 1048576 || users[0].ExpiredAt != 1800000000 {
+		t.Fatalf("quota/expired fields not decoded: %+v", users[0])
+	}
+
+	resp, err := c.ReportUserTraffic(context.Background(), []UserTraffic{{UID: 42, Upload: 100, Download: 200}})
+	if err != nil {
+		t.Fatalf("ReportUserTraffic err: %v", err)
+	}
+	if len(resp.KickUsers) != 2 || resp.KickUsers[0] != 42 || len(resp.KickUuids) != 1 || resp.KickUuids[0] != "u-42" {
+		t.Fatalf("unexpected kick response: %+v", resp)
+	}
+}

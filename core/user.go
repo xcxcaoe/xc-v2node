@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	log "github.com/sirupsen/logrus"
 	panel "github.com/wyx2685/v2node/api/v2board"
 	"github.com/wyx2685/v2node/common/counter"
 	"github.com/wyx2685/v2node/common/format"
@@ -43,33 +44,60 @@ func (v *V2Core) GetUserManager(tag string) (proxy.UserManager, error) {
 }
 
 func (vc *V2Core) DelUsers(users []panel.UserInfo, tag string, _ *panel.NodeInfo) error {
+	return vc.KickUsers(users, tag, false)
+}
+
+// KickUsers 从入站移除用户鉴权并双向强制关闭其全部存量连接。
+// 单个用户 RemoveUser 报错时仅记录警告并继续清理其余用户，杜绝整批删除被卡死。
+// preserveCounter=true 时暂保留待上报流量计数器与 uidMap，供本地自熔断后立刻将尾流上报给面板再清理。
+func (vc *V2Core) KickUsers(users []panel.UserInfo, tag string, preserveCounter bool) error {
+	if len(users) == 0 {
+		return nil
+	}
 	userManager, err := vc.GetUserManager(tag)
 	if err != nil {
 		return fmt.Errorf("get user manager error: %s", err)
 	}
-	var user string
 	vc.users.mapLock.Lock()
 	defer vc.users.mapLock.Unlock()
 	for i := range users {
-		user = format.UserTag(tag, users[i].Uuid)
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		err = userManager.RemoveUser(ctx, user)
+		user := format.UserTag(tag, users[i].Uuid)
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		rmErr := userManager.RemoveUser(ctx, user)
 		cancel()
-		if err != nil {
-			return err
+		if rmErr != nil {
+			log.WithFields(log.Fields{
+				"tag":  tag,
+				"uid":  users[i].Id,
+				"user": user,
+				"err":  rmErr,
+			}).Warn("RemoveUser returned error, continuing cleanup")
 		}
-		delete(vc.users.uidMap, user)
-		if v, ok := vc.dispatcher.Counter.Load(tag); ok {
-			tc := v.(*counter.TrafficCounter)
-			tc.Delete(user)
-		}
-		if v, ok := vc.dispatcher.LinkManagers.Load(user); ok {
+		if v, ok := vc.dispatcher.LinkManagers.LoadAndDelete(user); ok {
 			lm := v.(*dispatcher.LinkManager)
 			lm.CloseAll()
-			vc.dispatcher.LinkManagers.Delete(user)
+		}
+		if !preserveCounter {
+			delete(vc.users.uidMap, user)
+			if v, ok := vc.dispatcher.Counter.Load(tag); ok {
+				tc := v.(*counter.TrafficCounter)
+				tc.Delete(user)
+			}
 		}
 	}
 	return nil
+}
+
+// ClearUserTrafficState 在本地自熔断将尾流上报面板后清理残留计数器与 uidMap 映射。
+func (vc *V2Core) ClearUserTrafficState(tag string, uuid string) {
+	user := format.UserTag(tag, uuid)
+	vc.users.mapLock.Lock()
+	delete(vc.users.uidMap, user)
+	if v, ok := vc.dispatcher.Counter.Load(tag); ok {
+		tc := v.(*counter.TrafficCounter)
+		tc.Delete(user)
+	}
+	vc.users.mapLock.Unlock()
 }
 
 func (vc *V2Core) GetUserTrafficSlice(tag string, mintraffic int) ([]panel.UserTraffic, error) {

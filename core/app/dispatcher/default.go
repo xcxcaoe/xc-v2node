@@ -181,24 +181,25 @@ func (d *DefaultDispatcher) getLink(ctx context.Context) (*transport.Link, *tran
 			common.Interrupt(inboundLink.Reader)
 			return nil, nil, nil, errors.New("get limiter ", sessionInbound.Tag, " error: ", err)
 		}
-		// Speed Limit and Device Limit
-		w, reject := limit.CheckLimit(user.Email,
+		// Speed Limit, Device Limit, Local Quota & Expiry Check
+		w, userLimit, reject := limit.CheckLimitWithUser(user.Email,
 			sessionInbound.Source.Address.IP().String(),
 			sessionInbound.Source.Network == net.Network_TCP)
 		if reject {
-			errors.LogInfo(ctx, "Limited ", user.Email, " by conn or ip")
+			errors.LogInfo(ctx, "Limited ", user.Email, " by conn, ip, quota or expiry")
 			common.Close(outboundLink.Writer)
 			common.Close(inboundLink.Writer)
 			common.Interrupt(outboundLink.Reader)
 			common.Interrupt(inboundLink.Reader)
-			return nil, nil, nil, errors.New("Limited ", user.Email, " by conn or ip")
+			return nil, nil, nil, errors.New("Limited ", user.Email, " by conn, ip, quota or expiry")
 		}
 		var lm *LinkManager
 		if lmloaded, ok := d.LinkManagers.Load(user.Email); !ok {
 			lm = &LinkManager{
-				links: make(map[*ManagedWriter]buf.Reader),
+				links: make(map[*ManagedWriter]managedLinkEndpoints),
 			}
-			d.LinkManagers.Store(user.Email, lm)
+			actual, _ := d.LinkManagers.LoadOrStore(user.Email, lm)
+			lm = actual.(*LinkManager)
 		} else {
 			lm = lmloaded.(*LinkManager)
 		}
@@ -206,17 +207,38 @@ func (d *DefaultDispatcher) getLink(ctx context.Context) (*transport.Link, *tran
 			writer:  uplinkWriter,
 			manager: lm,
 		}
-		lm.AddLink(managedWriter, outboundLink.Reader)
+		// 登记上下行四端，确保踢出或配额归零时双向强制瞬时断流且堵死并发逃逸
+		if !lm.AddLink(managedWriter, outboundLink.Reader, []buf.Writer{downlinkWriter}, inboundLink.Reader) {
+			errors.LogInfo(ctx, "Rejected ", user.Email, " because link manager is already closed")
+			common.Close(outboundLink.Writer)
+			common.Close(inboundLink.Writer)
+			common.Interrupt(outboundLink.Reader)
+			common.Interrupt(inboundLink.Reader)
+			return nil, nil, nil, errors.New("User link manager closed: ", user.Email)
+		}
 		inboundLink.Writer = managedWriter
 		if w != nil {
 			sessionInbound.CanSpliceCopy = 3
 			inboundLink.Writer = rate.NewRateLimitWriter(inboundLink.Writer, w)
 			outboundLink.Writer = rate.NewRateLimitWriter(outboundLink.Writer, w)
 		}
+		if userLimit != nil {
+			inboundLink.Writer = &QuotaGuardWriter{
+				Writer: inboundLink.Writer,
+				Limit:  limit,
+				User:   userLimit,
+			}
+			outboundLink.Writer = &QuotaGuardWriter{
+				Writer: outboundLink.Writer,
+				Limit:  limit,
+				User:   userLimit,
+			}
+		}
 		var t *counter.TrafficCounter
 		if c, ok := d.Counter.Load(sessionInbound.Tag); !ok {
 			t = counter.NewTrafficCounter()
-			d.Counter.Store(sessionInbound.Tag, t)
+			actual, _ := d.Counter.LoadOrStore(sessionInbound.Tag, t)
+			t = actual.(*counter.TrafficCounter)
 		} else {
 			t = c.(*counter.TrafficCounter)
 		}
@@ -365,22 +387,23 @@ func (d *DefaultDispatcher) DispatchLink(ctx context.Context, destination net.De
 			common.Interrupt(outbound.Reader)
 			return errors.New("get limiter ", sessionInbound.Tag, " error: ", err)
 		}
-		// Speed Limit and Device Limit
-		w, reject := limit.CheckLimit(user.Email,
+		// Speed Limit, Device Limit, Local Quota & Expiry Check
+		w, userLimit, reject := limit.CheckLimitWithUser(user.Email,
 			sessionInbound.Source.Address.IP().String(),
 			sessionInbound.Source.Network == net.Network_TCP)
 		if reject {
-			errors.LogInfo(ctx, "Limited ", user.Email, " by conn or ip")
+			errors.LogInfo(ctx, "Limited ", user.Email, " by conn, ip, quota or expiry")
 			common.Close(outbound.Writer)
 			common.Interrupt(outbound.Reader)
-			return errors.New("Limited ", user.Email, " by conn or ip")
+			return errors.New("Limited ", user.Email, " by conn, ip, quota or expiry")
 		}
 		var lm *LinkManager
 		if lmloaded, ok := d.LinkManagers.Load(user.Email); !ok {
 			lm = &LinkManager{
-				links: make(map[*ManagedWriter]buf.Reader),
+				links: make(map[*ManagedWriter]managedLinkEndpoints),
 			}
-			d.LinkManagers.Store(user.Email, lm)
+			actual, _ := d.LinkManagers.LoadOrStore(user.Email, lm)
+			lm = actual.(*LinkManager)
 		} else {
 			lm = lmloaded.(*LinkManager)
 		}
@@ -393,21 +416,37 @@ func (d *DefaultDispatcher) DispatchLink(ctx context.Context, destination net.De
 			sessionInbound.CanSpliceCopy = 3
 			outbound.Writer = rate.NewRateLimitWriter(outbound.Writer, w)
 		}
+		if userLimit != nil {
+			outbound.Writer = &QuotaGuardWriter{
+				Writer: outbound.Writer,
+				Limit:  limit,
+				User:   userLimit,
+			}
+		}
 		var t *counter.TrafficCounter
 		if c, ok := d.Counter.Load(sessionInbound.Tag); !ok {
 			t = counter.NewTrafficCounter()
-			d.Counter.Store(sessionInbound.Tag, t)
+			actual, _ := d.Counter.LoadOrStore(sessionInbound.Tag, t)
+			t = actual.(*counter.TrafficCounter)
 		} else {
 			t = c.(*counter.TrafficCounter)
 		}
 
 		ts := t.GetCounter(user.Email)
 		downcounter := &counter.XrayTrafficCounter{V: &ts.DownCounter}
+		rawOutboundReader := outbound.Reader
 		outbound.Reader = &CounterReader{
-			Reader:  &buf.TimeoutWrapperReader{Reader: outbound.Reader},
+			Reader:  &buf.TimeoutWrapperReader{Reader: rawOutboundReader},
 			Counter: &ts.UpCounter,
+			Limit:   limit,
+			User:    userLimit,
 		}
-		lm.AddLink(managedWriter, outbound.Reader)
+		if !lm.AddLink(managedWriter, rawOutboundReader, nil, outbound.Reader) {
+			errors.LogInfo(ctx, "Rejected ", user.Email, " because link manager is already closed")
+			common.Close(managedWriter.writer)
+			common.Interrupt(rawOutboundReader)
+			return errors.New("User link manager closed: ", user.Email)
+		}
 		outbound.Writer = &dispatcher.SizeStatWriter{
 			Counter: downcounter,
 			Writer:  outbound.Writer,

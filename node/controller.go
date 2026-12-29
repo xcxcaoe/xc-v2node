@@ -24,6 +24,10 @@ type Controller struct {
 	limiter                 *limiter.Limiter
 	userMu                  sync.Mutex
 	kickReportMu            sync.Mutex
+	reportedOnlineMu        sync.Mutex
+	reportedOnlineUIDs      map[int]struct{}
+	aliveFetchFailCount     int
+	aliveFetchFailSince     time.Time
 	userList                []panel.UserInfo
 	aliveMap                map[int]int
 	conf                    *conf.NodeConfig
@@ -70,7 +74,8 @@ func (c *Controller) Start(x *core.V2Core) error {
 	}
 	c.aliveMap, err = c.apiClient.GetUserAlive(context.Background())
 	if err != nil {
-		return fmt.Errorf("failed to get user alive list: %s", err)
+		log.WithField("tag", node.Tag).Warnf("Initial get user alive list failed (fallback empty): %v", err)
+		c.aliveMap = make(map[int]int)
 	}
 	c.tag = node.Tag
 

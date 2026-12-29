@@ -118,22 +118,21 @@ func (c *Client) GetUserAlive(ctx context.Context) (map[int]int, error) {
 		ForceContentType("application/json").
 		Get(path)
 	if err != nil {
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			return nil, err
-		}
-		c.AliveMap.Alive = make(map[int]int)
-		return c.AliveMap.Alive, nil
+		return nil, err
 	}
-	if r == nil || r.RawResponse == nil || r.StatusCode() >= 399 {
-		c.AliveMap.Alive = make(map[int]int)
-		return c.AliveMap.Alive, nil
+	if r == nil || r.RawResponse == nil {
+		return nil, errors.New("empty response from alivelist")
 	}
 	defer r.RawResponse.Body.Close()
+	if r.StatusCode() >= 399 {
+		return nil, fmt.Errorf("alivelist returned status %d", r.StatusCode())
+	}
 	if err := json.Unmarshal(r.Body(), c.AliveMap); err != nil {
-		fmt.Printf("unmarshal user alive list error: %s", err)
+		return nil, fmt.Errorf("unmarshal user alive list error: %w", err)
+	}
+	if c.AliveMap.Alive == nil {
 		c.AliveMap.Alive = make(map[int]int)
 	}
-
 	return c.AliveMap.Alive, nil
 }
 
@@ -167,15 +166,16 @@ func (c *Client) ReportUserTraffic(ctx context.Context, userTraffic []UserTraffi
 
 func (c *Client) ReportNodeOnlineUsers(ctx context.Context, data *map[int][]string) error {
 	const path = "/api/v1/server/UniProxy/alive"
-	_, err := c.client.R().
+	resp, err := c.client.R().
 		SetContext(ctx).
 		SetBody(data).
 		ForceContentType("application/json").
 		Post(path)
-
 	if err != nil {
 		return err
 	}
-
+	if resp != nil && resp.StatusCode() >= 400 {
+		return fmt.Errorf("report online users returned status %d", resp.StatusCode())
+	}
 	return nil
 }

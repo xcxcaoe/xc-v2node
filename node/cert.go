@@ -120,7 +120,7 @@ func isValidSelfCert(certPath, expectedDomain string) bool {
 		return false
 	}
 	now := time.Now()
-	if now.After(parsed.NotAfter) || now.Before(parsed.NotBefore) {
+	if now.After(parsed.NotAfter) || now.Before(parsed.NotBefore) || parsed.NotAfter.Before(now.Add(30*24*time.Hour)) {
 		return false
 	}
 	if expectedDomain != "" {

@@ -94,22 +94,38 @@ func (c *Controller) nodeInfoMonitor(ctx context.Context) (err error) {
 		}).Error("Get user list failed")
 		return nil
 	}
-	// get user alive
+	// get user alive（接口短暂抖动时沿用上次快照，连续失败 >= 3 周期且持续 >= 120s 后降级为本机限制）
 	newA, err := c.apiClient.GetUserAlive(ctx)
 	if err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return err
 		}
-		log.WithFields(log.Fields{
-			"tag": c.tag,
-			"err": err,
-		}).Error("Get alive list failed")
-		return nil
-	}
-
-	// update alive list
-	if newA != nil {
-		c.limiter.AliveList = newA
+		if c.aliveFetchFailCount == 0 {
+			c.aliveFetchFailSince = time.Now()
+		}
+		c.aliveFetchFailCount++
+		grace := 3 * c.info.PullInterval
+		if grace < 120*time.Second {
+			grace = 120 * time.Second
+		}
+		if c.aliveFetchFailCount >= 3 && time.Since(c.aliveFetchFailSince) >= grace {
+			c.limiter.SetAliveList(make(map[int]int))
+			log.WithFields(log.Fields{
+				"tag":   c.tag,
+				"fails": c.aliveFetchFailCount,
+				"err":   err,
+			}).Warn("Get alive list persistently failed, falling back to local device limit")
+		} else {
+			log.WithFields(log.Fields{
+				"tag":   c.tag,
+				"fails": c.aliveFetchFailCount,
+				"err":   err,
+			}).Warn("Get alive list failed, keeping cached alive snapshot")
+		}
+	} else if newA != nil {
+		c.aliveFetchFailCount = 0
+		c.aliveFetchFailSince = time.Time{}
+		c.limiter.SetAliveList(newA)
 	}
 	// 兜底清理已达本地到期时间戳的静默挂机用户（即便本周期面板返回 304 也能秒级剔除）
 	if c.limiter != nil {

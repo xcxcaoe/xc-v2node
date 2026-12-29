@@ -138,6 +138,10 @@ func buildInbound(nodeInfo *panel.NodeInfo, tag string) (*core.InboundHandlerCon
 				in.StreamSetting = &coreConf.StreamConfig{}
 			}
 			in.StreamSetting.Security = "tls"
+			echServerKeys, err := PrepareECHServerKeys(nodeInfo.Common.TlsSettings)
+			if err != nil {
+				return nil, fmt.Errorf("prepare custom ECH server keys error: %w", err)
+			}
 			in.StreamSetting.TLSSettings = &coreConf.TLSConfig{
 				Certs: []*coreConf.TLSCertConfig{
 					{
@@ -147,6 +151,7 @@ func buildInbound(nodeInfo *panel.NodeInfo, tag string) (*core.InboundHandlerCon
 					},
 				},
 				RejectUnknownSNI: nodeInfo.Common.CertInfo.RejectUnknownSni,
+				ECHServerKeys:    echServerKeys,
 			}
 			if nodeInfo.Type == "hysteria2" || nodeInfo.Type == "tuic" {
 				alpnList := &coreConf.StringList{"h3"}
@@ -347,6 +352,7 @@ type ShadowsocksHTTPNetworkSettings struct {
 	AcceptProxyProtocol bool   `json:"acceptProxyProtocol"`
 	Path                string `json:"path"`
 	Host                string `json:"Host"`
+	HostLower           string `json:"host"`
 }
 
 func buildShadowsocks(nodeInfo *panel.NodeInfo, inbound *coreConf.InboundDetourConfig) error {
@@ -378,47 +384,53 @@ func buildShadowsocks(nodeInfo *panel.NodeInfo, inbound *coreConf.InboundDetourC
 	settings.Users = append(settings.Users, defaultSSuser)
 	// Default: support both tcp and udp
 	settings.NetworkList = &coreConf.NetworkList{"tcp", "udp"}
-	// Only set StreamSetting when NetworkSettings is configured
+
+	shttp := &ShadowsocksHTTPNetworkSettings{}
 	if len(s.NetworkSettings) != 0 {
-		shttp := &ShadowsocksHTTPNetworkSettings{}
 		err := json.Unmarshal(s.NetworkSettings, shttp)
 		if err != nil {
 			return fmt.Errorf("unmarshal shadowsocks settings error: %s", err)
 		}
-		// HTTP obfuscation requires TCP only (PROXY protocol can work with UDP)
-		if shttp.Path != "" || shttp.Host != "" {
-			// Restrict protocol-level network list to TCP only for HTTP obfuscation
-			settings.NetworkList = &coreConf.NetworkList{"tcp"}
-		}
+	}
+	effectiveHost := strings.TrimSpace(shttp.Host)
+	if effectiveHost == "" {
+		effectiveHost = strings.TrimSpace(shttp.HostLower)
+	}
+	enableHTTPObfs := strings.EqualFold(strings.TrimSpace(s.Obfs), "http") ||
+		strings.EqualFold(strings.TrimSpace(s.Network), "http") ||
+		strings.TrimSpace(shttp.Path) != "" ||
+		effectiveHost != ""
 
-		// Set StreamSetting for TCP features (PROXY protocol and/or HTTP obfuscation)
-		if shttp.AcceptProxyProtocol || shttp.Path != "" || shttp.Host != "" {
-			t := coreConf.TransportProtocol("tcp")
-			inbound.StreamSetting = &coreConf.StreamConfig{Network: &t}
-			inbound.StreamSetting.TCPSettings = &coreConf.TCPConfig{}
-			inbound.StreamSetting.TCPSettings.AcceptProxyProtocol = shttp.AcceptProxyProtocol
-			// Set HTTP header settings if path or host is configured
-			if shttp.Path != "" || shttp.Host != "" {
-				httpHeader := map[string]interface{}{
-					"type":    "http",
-					"request": map[string]interface{}{},
+	// HTTP obfuscation requires TCP only (PROXY protocol can work with UDP)
+	if enableHTTPObfs {
+		settings.NetworkList = &coreConf.NetworkList{"tcp"}
+	}
+
+	// Set StreamSetting for TCP features (PROXY protocol and/or HTTP obfuscation)
+	if shttp.AcceptProxyProtocol || enableHTTPObfs {
+		t := coreConf.TransportProtocol("tcp")
+		inbound.StreamSetting = &coreConf.StreamConfig{Network: &t}
+		inbound.StreamSetting.TCPSettings = &coreConf.TCPConfig{}
+		inbound.StreamSetting.TCPSettings.AcceptProxyProtocol = shttp.AcceptProxyProtocol
+		if enableHTTPObfs {
+			httpHeader := map[string]interface{}{
+				"type":    "http",
+				"request": map[string]interface{}{},
+			}
+			request := httpHeader["request"].(map[string]interface{})
+			path := strings.TrimSpace(shttp.Path)
+			if path == "" {
+				path = "/"
+			}
+			request["path"] = []string{path}
+			if effectiveHost != "" {
+				request["headers"] = map[string]interface{}{
+					"Host": []string{effectiveHost},
 				}
-				request := httpHeader["request"].(map[string]interface{})
-				// Use "/" as default path if not specified
-				path := shttp.Path
-				if path == "" {
-					path = "/"
-				}
-				request["path"] = []string{path}
-				if shttp.Host != "" {
-					request["headers"] = map[string]interface{}{
-						"Host": []string{shttp.Host},
-					}
-				}
-				headerJSON, err := json.Marshal(httpHeader)
-				if err == nil {
-					inbound.StreamSetting.TCPSettings.HeaderConfig = json.RawMessage(headerJSON)
-				}
+			}
+			headerJSON, err := json.Marshal(httpHeader)
+			if err == nil {
+				inbound.StreamSetting.TCPSettings.HeaderConfig = json.RawMessage(headerJSON)
 			}
 		}
 	}

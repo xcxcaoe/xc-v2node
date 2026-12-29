@@ -97,6 +97,10 @@ type TlsSettings struct {
 	Provider         string   `json:"provider"`
 	DNSEnv           string   `json:"dns_env"`
 	RejectUnknownSni string   `json:"reject_unknown_sni"`
+	Ech              string   `json:"ech"`
+	EchServerName    string   `json:"ech_server_name"`
+	EchKey           string   `json:"ech_key"`
+	EchConfig        string   `json:"ech_config"`
 }
 
 type CertInfo struct {

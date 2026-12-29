@@ -23,7 +23,8 @@ type Limiter struct {
 	Nodetype       string         // Node type, e.g. "v2ray", "trojan", "shadowsocks"
 	SpeedLimit     int            // Node speed limit in Mbps
 	UserOnlineIP   *sync.Map      // Key: TagUUID, value: {Key: Ip, value: Uid}
-	OldUserOnline  *sync.Map      // Key: Ip, value: Uid
+	OldUserOnline  *sync.Map      // Legacy field kept for compatibility; runtime uses oldUserOnlinePtr
+	oldUserOnlineP atomic.Pointer[sync.Map]
 	UUIDtoUID      map[string]int // Key: UUID, value: Uid
 	UserLimitInfo  *sync.Map      // Key: TagUUID value: *UserLimitInfo
 	SpeedLimiter   *sync.Map      // key: TagUUID, value: *DynamicBucket
@@ -49,14 +50,16 @@ type UserLimitInfo struct {
 }
 
 func AddLimiter(nodetype string, tag string, users []panel.UserInfo, aliveList map[int]int) *Limiter {
+	oldMap := new(sync.Map)
 	l := &Limiter{
 		Nodetype:      nodetype,
 		UserOnlineIP:  new(sync.Map),
 		UserLimitInfo: new(sync.Map),
 		SpeedLimiter:  new(sync.Map),
 		AliveList:     aliveList,
-		OldUserOnline: new(sync.Map),
+		OldUserOnline: oldMap,
 	}
+	l.oldUserOnlineP.Store(oldMap)
 	uuidmap := make(map[string]int, len(users))
 	for i := range users {
 		uuidmap[users[i].Uuid] = users[i].Id
@@ -96,6 +99,23 @@ func DeleteLimiter(tag string) {
 	limitLock.Lock()
 	delete(limiter, tag)
 	limitLock.Unlock()
+}
+
+// SetAliveList 并发安全地更新跨节点在线设备快照，消除定时拉取与连接热路径之间的 map 读写竞态。
+func (l *Limiter) SetAliveList(alive map[int]int) {
+	if alive == nil {
+		alive = make(map[int]int)
+	}
+	l.mu.Lock()
+	l.AliveList = alive
+	l.mu.Unlock()
+}
+
+func (l *Limiter) getOldOnlineMap() *sync.Map {
+	if m := l.oldUserOnlineP.Load(); m != nil {
+		return m
+	}
+	return l.OldUserOnline
 }
 
 // SetQuotaHandler 注册本地流量耗尽或到期熔断回调（触发后由 Controller 立即踢断存量连接并上报尾流）。
@@ -284,38 +304,59 @@ func (l *Limiter) CheckLimitWithUser(taguuid string, ip string, noUDPsource bool
 		return nil, nil, true
 	}
 	if noUDPsource || l.Nodetype == "hysteria2" || l.Nodetype == "tuic" {
-		// Store online user for device limit
-		newipMap := new(sync.Map)
-		newipMap.Store(ip, uid)
-		l.mu.RLock()
-		aliveIp := l.AliveList[uid]
-		l.mu.RUnlock()
-		// If any device is online
-		if v, loaded := l.UserOnlineIP.LoadOrStore(taguuid, newipMap); loaded {
-			oldipMap := v.(*sync.Map)
-			// If this is a new ip
-			if _, loaded := oldipMap.LoadOrStore(ip, uid); !loaded {
-				if v, loaded := l.OldUserOnline.Load(ip); loaded {
-					if v.(int) == uid {
-						l.OldUserOnline.Delete(ip)
-					}
-				} else if deviceLimit > 0 {
-					if deviceLimit <= aliveIp {
-						oldipMap.Delete(ip)
+		// 热路径优化：已记录在线用户的连接优先走无堆分配快路径，避免每次连接都 new(sync.Map)
+		oldOnline := l.getOldOnlineMap()
+		if v, exists := l.UserOnlineIP.Load(taguuid); exists {
+			ipMap := v.(*sync.Map)
+			if _, ipKnown := ipMap.Load(ip); !ipKnown {
+				l.mu.RLock()
+				aliveIp := l.AliveList[uid]
+				l.mu.RUnlock()
+				if _, loaded := ipMap.LoadOrStore(ip, uid); !loaded {
+					if oldOnline != nil {
+						if ov, ok := oldOnline.Load(ip); ok && ov.(int) == uid {
+							oldOnline.Delete(ip)
+						} else if deviceLimit > 0 && deviceLimit <= aliveIp {
+							ipMap.Delete(ip)
+							return nil, nil, true
+						}
+					} else if deviceLimit > 0 && deviceLimit <= aliveIp {
+						ipMap.Delete(ip)
 						return nil, nil, true
 					}
 				}
 			}
-		} else if v, ok := l.OldUserOnline.Load(ip); ok {
-			if v.(int) == uid {
-				l.OldUserOnline.Delete(ip)
-			}
 		} else {
-			if deviceLimit > 0 {
-				if deviceLimit <= aliveIp {
+			l.mu.RLock()
+			aliveIp := l.AliveList[uid]
+			l.mu.RUnlock()
+			newipMap := new(sync.Map)
+			newipMap.Store(ip, uid)
+			if v, loaded := l.UserOnlineIP.LoadOrStore(taguuid, newipMap); loaded {
+				oldipMap := v.(*sync.Map)
+				if _, loaded := oldipMap.LoadOrStore(ip, uid); !loaded {
+					if oldOnline != nil {
+						if ov, ok := oldOnline.Load(ip); ok && ov.(int) == uid {
+							oldOnline.Delete(ip)
+						} else if deviceLimit > 0 && deviceLimit <= aliveIp {
+							oldipMap.Delete(ip)
+							return nil, nil, true
+						}
+					} else if deviceLimit > 0 && deviceLimit <= aliveIp {
+						oldipMap.Delete(ip)
+						return nil, nil, true
+					}
+				}
+			} else if oldOnline != nil {
+				if ov, ok := oldOnline.Load(ip); ok && ov.(int) == uid {
+					oldOnline.Delete(ip)
+				} else if deviceLimit > 0 && deviceLimit <= aliveIp {
 					l.UserOnlineIP.Delete(taguuid)
 					return nil, nil, true
 				}
+			} else if deviceLimit > 0 && deviceLimit <= aliveIp {
+				l.UserOnlineIP.Delete(taguuid)
+				return nil, nil, true
 			}
 		}
 	}
@@ -336,20 +377,21 @@ func (l *Limiter) CheckLimitWithUser(taguuid string, ip string, noUDPsource bool
 
 func (l *Limiter) GetOnlineDevice() (*[]panel.OnlineUser, error) {
 	var onlineUser []panel.OnlineUser
-	l.OldUserOnline = new(sync.Map)
+	nextOld := new(sync.Map)
 	l.UserOnlineIP.Range(func(key, value interface{}) bool {
 		taguuid := key.(string)
 		ipMap := value.(*sync.Map)
 		ipMap.Range(func(key, value interface{}) bool {
 			uid := value.(int)
 			ip := key.(string)
-			l.OldUserOnline.Store(ip, uid)
+			nextOld.Store(ip, uid)
 			onlineUser = append(onlineUser, panel.OnlineUser{UID: uid, IP: ip})
 			return true
 		})
 		l.UserOnlineIP.Delete(taguuid) // Reset online device
 		return true
 	})
+	l.oldUserOnlineP.Store(nextOld)
 
 	return &onlineUser, nil
 }

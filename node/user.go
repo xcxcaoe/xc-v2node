@@ -40,28 +40,32 @@ func (c *Controller) reportUserTrafficTask(ctx context.Context) (err error) {
 			"tag": c.tag,
 			"err": err,
 		}).Info("Get online device failed")
-	} else if len(*onlineDevice) > 0 {
+	} else {
 		var result []panel.OnlineUser
-		var nocountUID = make(map[int]struct{})
-		for _, traffic := range userTraffic {
-			total := traffic.Upload + traffic.Download
-			if total < int64(devicemin*1000) {
-				nocountUID[traffic.UID] = struct{}{}
+		if len(*onlineDevice) > 0 {
+			nocountUID := make(map[int]struct{})
+			if devicemin > 0 {
+				trafficByUID := make(map[int]int64, len(userTraffic))
+				for _, traffic := range userTraffic {
+					trafficByUID[traffic.UID] += traffic.Upload + traffic.Download
+				}
+				minBytes := int64(devicemin) * 1000
+				for _, online := range *onlineDevice {
+					if trafficByUID[online.UID] < minBytes {
+						nocountUID[online.UID] = struct{}{}
+					}
+				}
+			}
+			for _, online := range *onlineDevice {
+				if _, ok := nocountUID[online.UID]; !ok {
+					result = append(result, online)
+				}
 			}
 		}
-		for _, online := range *onlineDevice {
-			if _, ok := nocountUID[online.UID]; !ok {
-				result = append(result, online)
-			}
-		}
-		data := make(map[int][]string)
-		for _, onlineuser := range result {
-			// json structure: { UID1:["ip1","ip2"],UID2:["ip3","ip4"] }
-			data[onlineuser.UID] = append(data[onlineuser.UID], onlineuser.IP)
-		}
-		if len(data) != 0 {
-			err := c.apiClient.ReportNodeOnlineUsers(ctx, &data)
-			if err != nil {
+
+		data, currentActiveUIDs := c.buildOnlineReportPayload(result)
+		if len(data) > 0 {
+			if err := c.apiClient.ReportNodeOnlineUsers(ctx, &data); err != nil {
 				log.WithFields(log.Fields{
 					"tag": c.tag,
 					"err": err,
@@ -69,12 +73,45 @@ func (c *Controller) reportUserTrafficTask(ctx context.Context) (err error) {
 				if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 					return err
 				}
+			} else {
+				c.commitReportedOnlineUIDs(currentActiveUIDs)
+				if len(*onlineDevice) > 0 || len(data) > 0 {
+					log.WithField("tag", c.tag).Infof("Total %d online users, %d Reported (%d slots synced)", len(*onlineDevice), len(result), len(data))
+				}
 			}
 		}
-		log.WithField("tag", c.tag).Infof("Total %d online users, %d Reported", len(*onlineDevice), len(result))
 	}
 
 	return nil
+}
+
+// buildOnlineReportPayload 构造上报给面板 /UniProxy/alive 的快照：
+// 对本周期活跃达标用户上报 IP 列表；对上一周期曾在本节点上报在线、但本周期已离线或未达流量阈值的用户，
+// 主动发送空数组 [] 通知面板立即清除本节点设备名额（对标 oxrift 跨节点设备名额秒级释放）。
+func (c *Controller) buildOnlineReportPayload(active []panel.OnlineUser) (map[int][]string, map[int]struct{}) {
+	data := make(map[int][]string)
+	currentUIDs := make(map[int]struct{})
+	for _, onlineuser := range active {
+		data[onlineuser.UID] = append(data[onlineuser.UID], onlineuser.IP)
+		currentUIDs[onlineuser.UID] = struct{}{}
+	}
+
+	c.reportedOnlineMu.Lock()
+	for prevUID := range c.reportedOnlineUIDs {
+		if _, stillOnline := data[prevUID]; !stillOnline {
+			data[prevUID] = []string{}
+		}
+	}
+	c.reportedOnlineMu.Unlock()
+
+	return data, currentUIDs
+}
+
+// commitReportedOnlineUIDs 仅在面板确认 2xx 后提交最新活跃集合；若上报失败则保留旧集合以便下周期重试释放，避免名额卡死。
+func (c *Controller) commitReportedOnlineUIDs(currentUIDs map[int]struct{}) {
+	c.reportedOnlineMu.Lock()
+	c.reportedOnlineUIDs = currentUIDs
+	c.reportedOnlineMu.Unlock()
 }
 
 // handleLocalQuotaExceeded 当转发热路径检测到某用户达到本地剩余配额或到达到期时间戳时毫秒级触发：

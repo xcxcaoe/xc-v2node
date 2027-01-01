@@ -52,13 +52,15 @@ if [ "$(getconf WORD_BIT)" != '32' ] && [ "$(getconf LONG_BIT)" != '64' ] ; then
 fi
 
 # os version
+os_version=""
 if [[ -f /etc/os-release ]]; then
-    os_version=$(awk -F'[= ."]' '/VERSION_ID/{print $3}' /etc/os-release)
+    os_version=$(grep -E '^VERSION_ID=' /etc/os-release 2>/dev/null | head -n 1 | cut -d= -f2 | tr -d '"' | grep -oE '^[0-9]+' || true)
 fi
 if [[ -z "$os_version" && -f /etc/lsb-release ]]; then
-    os_version=$(awk -F'[= ."]+' '/DISTRIB_RELEASE/{print $2}' /etc/lsb-release)
+    os_version=$(grep -E '^DISTRIB_RELEASE=' /etc/lsb-release 2>/dev/null | head -n 1 | cut -d= -f2 | tr -d '"' | grep -oE '^[0-9]+' || true)
 fi
 
+if [[ -n "$os_version" && "$os_version" =~ ^[0-9]+$ ]]; then
 if [[ x"${release}" == x"centos" ]]; then
     if [[ ${os_version} -le 6 ]]; then
         echo -e "${red}请使用 CentOS 7 或更高版本的系统！${plain}\n" && exit 1
@@ -74,6 +76,7 @@ elif [[ x"${release}" == x"debian" ]]; then
     if [[ ${os_version} -lt 8 ]]; then
         echo -e "${red}请使用 Debian 8 或更高版本的系统！${plain}\n" && exit 1
     fi
+fi
 fi
 
 confirm() {
@@ -106,8 +109,30 @@ before_show_menu() {
     show_menu
 }
 
+run_remote_installer() {
+    local url="https://raw.githubusercontent.com/xcxcaoe/xc-v2node/gvboard/script/install.sh"
+    local tmp_sh="/tmp/xc_v2node_install_$$.sh"
+    if command -v curl >/dev/null 2>&1; then
+        curl -fsSL "$url" | sed '1s/^\xef\xbb\xbf//;s/\r$//' > "$tmp_sh"
+    elif command -v wget >/dev/null 2>&1; then
+        wget -qO- "$url" | sed '1s/^\xef\xbb\xbf//;s/\r$//' > "$tmp_sh"
+    else
+        echo -e "${red}未找到 curl 或 wget，无法拉取安装脚本${plain}"
+        return 1
+    fi
+    if [[ ! -s "$tmp_sh" ]]; then
+        rm -f "$tmp_sh"
+        echo -e "${red}拉取安装脚本失败${plain}"
+        return 1
+    fi
+    bash "$tmp_sh" "$@"
+    local rc=$?
+    rm -f "$tmp_sh"
+    return $rc
+}
+
 install() {
-    bash <(curl -Ls https://raw.githubusercontent.com/xcxcaoe/xc-v2node/gvboard/script/install.sh)
+    run_remote_installer
     if [[ $? == 0 ]]; then
         if [[ $# == 0 ]]; then
             start
@@ -123,7 +148,7 @@ update() {
     else
         version=$2
     fi
-    bash <(curl -Ls https://raw.githubusercontent.com/xcxcaoe/xc-v2node/gvboard/script/install.sh) $version
+    run_remote_installer $version
     if [[ $? == 0 ]]; then
         echo -e "${green}更新完成，已自动重启 v2node，请使用 v2node log 查看运行日志${plain}"
         exit

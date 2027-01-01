@@ -307,42 +307,67 @@ EOF
 
 install_v2node() {
     local version_param="$1"
-    if [[ -e /usr/local/v2node/ ]]; then
-        rm -rf /usr/local/v2node/
-    fi
+    local tmp_dir="/tmp/v2node_install_$$"
+    rm -rf "$tmp_dir"
+    mkdir -p "$tmp_dir"
 
-    mkdir /usr/local/v2node/ -p
-    cd /usr/local/v2node/
-
-    if  [[ -z "$version_param" ]] ; then
+    if [[ -z "$version_param" ]] ; then
         last_version=$(dl_to_stdout "https://api.github.com/repos/xcxcaoe/xc-v2node/releases" | grep '"tag_name":' | grep '\-gvboard' | sed -E 's/.*"([^"]+)".*/\1/' | sort -V | tail -n 1 || true)
         if [[ -z "$last_version" ]] && command -v curl >/dev/null 2>&1; then
             last_version=$(curl -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/xcxcaoe/xc-v2node/releases/latest" 2>/dev/null | awk -F/ '{print $NF}' | grep '\-gvboard' || true)
         fi
         if [[ -z "$last_version" ]]; then
-            last_version="v0.4.9-gvboard.5-xc16"
+            last_version="v0.4.9-gvboard.5-xc19"
         fi
         echo -e "${green}检测到最新 xc-v2node 版本：${last_version}，开始安装...${plain}"
         url="https://github.com/xcxcaoe/xc-v2node/releases/download/${last_version}/v2node-linux-${arch}.zip"
-        if ! dl_to_file "$url" /usr/local/v2node/v2node-linux.zip; then
-            echo -e "${red}下载 v2node 失败，请确保你的服务器能够访问 GitHub${plain}"
+        if ! dl_to_file "$url" "${tmp_dir}/v2node-linux.zip"; then
+            rm -rf "$tmp_dir"
+            echo -e "${red}下载 v2node 失败，请确保你的服务器能够访问 GitHub（原有安装未被改动）${plain}"
             exit 1
         fi
     else
         last_version="v${version_param#v}"
         url="https://github.com/xcxcaoe/xc-v2node/releases/download/${last_version}/v2node-linux-${arch}.zip"
-        if ! dl_to_file "$url" /usr/local/v2node/v2node-linux.zip; then
-            echo -e "${red}下载 v2node $1 失败，请确保此版本存在${plain}"
+        if ! dl_to_file "$url" "${tmp_dir}/v2node-linux.zip"; then
+            rm -rf "$tmp_dir"
+            echo -e "${red}下载 v2node $1 失败，请确保此版本存在（原有安装未被改动）${plain}"
             exit 1
         fi
     fi
 
-    unzip -oq v2node-linux.zip
-    rm v2node-linux.zip -f
-    chmod +x v2node
-    mkdir /etc/v2node/ -p
-    [[ -f geoip.dat ]] && cp -f geoip.dat /etc/v2node/
-    [[ -f geosite.dat ]] && cp -f geosite.dat /etc/v2node/
+    if ! unzip -oq "${tmp_dir}/v2node-linux.zip" -d "$tmp_dir" || [[ ! -s "${tmp_dir}/v2node" ]]; then
+        rm -rf "$tmp_dir"
+        echo -e "${red}解压 v2node 安装包失败或程序文件损坏，已中止安装（原有安装未被改动）${plain}"
+        exit 1
+    fi
+    rm -f "${tmp_dir}/v2node-linux.zip"
+    chmod +x "${tmp_dir}/v2node"
+
+    # 若存在早期历史临时并行服务 v2node-pq.service，先停用清理以防抢占端口
+    if [[ x"${release}" != x"alpine" ]] && systemctl list-unit-files 2>/dev/null | grep -q '^v2node-pq\.service'; then
+        echo -e "${yellow}检测到历史临时服务 v2node-pq.service，正在停用避免端口冲突...${plain}"
+        systemctl stop v2node-pq 2>/dev/null || true
+        systemctl disable v2node-pq 2>/dev/null || true
+        rm -f /etc/systemd/system/v2node-pq.service
+        systemctl daemon-reload 2>/dev/null || true
+    fi
+
+    # 下载解压验证成功后再停服并原子替换标准目录 /usr/local/v2node/
+    if [[ x"${release}" == x"alpine" ]]; then
+        service v2node stop >/dev/null 2>&1 || true
+    else
+        systemctl stop v2node >/dev/null 2>&1 || true
+    fi
+    rm -rf /usr/local/v2node
+    mkdir -p /usr/local/v2node
+    cp -a "${tmp_dir}/." /usr/local/v2node/
+    rm -rf "$tmp_dir"
+    cd /usr/local/v2node/
+    chmod +x /usr/local/v2node/v2node
+    mkdir -p /etc/v2node/
+    [[ -f /usr/local/v2node/geoip.dat ]] && cp -f /usr/local/v2node/geoip.dat /etc/v2node/
+    [[ -f /usr/local/v2node/geosite.dat ]] && cp -f /usr/local/v2node/geosite.dat /etc/v2node/
     if [[ x"${release}" == x"alpine" ]]; then
         rm /etc/init.d/v2node -f
         cat <<EOF > /etc/init.d/v2node
@@ -455,8 +480,14 @@ EOF
     fi
 
 
-    dl_to_stdout https://raw.githubusercontent.com/xcxcaoe/xc-v2node/gvboard/script/v2node.sh | sed '1s/^\xef\xbb\xbf//;s/\r$//' > /usr/bin/v2node
-    chmod +x /usr/bin/v2node
+    local tmp_mgr="/tmp/v2node_mgr_$$.sh"
+    if dl_to_stdout "https://raw.githubusercontent.com/xcxcaoe/xc-v2node/gvboard/script/v2node.sh" | sed '1s/^\xef\xbb\xbf//;s/\r$//' > "$tmp_mgr" && [[ -s "$tmp_mgr" ]] && head -n 1 "$tmp_mgr" | grep -q '^#!'; then
+        mv -f "$tmp_mgr" /usr/bin/v2node
+        chmod +x /usr/bin/v2node
+    else
+        rm -f "$tmp_mgr"
+        echo -e "${yellow}⚠ 下载管理脚本 /usr/bin/v2node 失败，保留现有脚本未覆盖（不影响 v2node 后台服务运行）${plain}"
+    fi
 
     cd $cur_dir
     rm -f install.sh
